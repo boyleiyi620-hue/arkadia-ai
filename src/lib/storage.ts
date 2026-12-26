@@ -4,6 +4,7 @@ const SETTINGS_KEY = 'arkadia:settings';
 const CHATS_KEY = 'arkadia:chats';
 const MODELS_CACHE_KEY = 'arkadia:models-cache';
 const MODEL_FLAGS_KEY = 'arkadia:model-flags';
+const RATE_LIMIT_KEY = 'arkadia:model-ratelimits';
 
 export const DEFAULT_SETTINGS: Settings = {
   apiKey: '',
@@ -116,6 +117,7 @@ export function saveModelCache(models: ORModel[]) {
       context_length: m.context_length,
       description: m.description,
       pricing: m.pricing,
+      supported_parameters: m.supported_parameters,
     }));
     localStorage.setItem(MODELS_CACHE_KEY, JSON.stringify(slim));
   } catch {
@@ -148,6 +150,35 @@ export function markModelToolsBroken(modelId: string): void {
       if (typeof at !== 'number' || Date.now() - at >= MODEL_FLAG_TTL) delete parsed[k];
     }
     localStorage.setItem(MODEL_FLAGS_KEY, JSON.stringify(parsed));
+  } catch {
+    // yoksay
+  }
+}
+
+/** Üst akış (upstream) tarafından geçici olarak kısıtlanan modelleri kısa süre hatırlar. */
+const RATE_LIMIT_TTL = 2 * 60 * 1000;
+
+export function isModelRateLimited(modelId: string): boolean {
+  try {
+    const raw = localStorage.getItem(RATE_LIMIT_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Record<string, number>;
+    const at = parsed[modelId];
+    return typeof at === 'number' && Date.now() - at < RATE_LIMIT_TTL;
+  } catch {
+    return false;
+  }
+}
+
+export function markModelRateLimited(modelId: string): void {
+  try {
+    const raw = localStorage.getItem(RATE_LIMIT_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    parsed[modelId] = Date.now();
+    for (const [k, at] of Object.entries(parsed)) {
+      if (typeof at !== 'number' || Date.now() - at >= RATE_LIMIT_TTL) delete parsed[k];
+    }
+    localStorage.setItem(RATE_LIMIT_KEY, JSON.stringify(parsed));
   } catch {
     // yoksay
   }

@@ -1,5 +1,12 @@
 import type { Attachment, Message, ORModel } from './types';
-import { isModelToolsBroken, loadModelCache, markModelToolsBroken, saveModelCache } from './storage';
+import {
+  isModelRateLimited,
+  isModelToolsBroken,
+  loadModelCache,
+  markModelRateLimited,
+  markModelToolsBroken,
+  saveModelCache,
+} from './storage';
 
 /** Sağlayıcı araç şemasını reddettiğinde denenecek çekirdek araç alt kümesi. */
 const CORE_TOOL_NAMES = new Set([
@@ -161,7 +168,13 @@ function friendlyError(status: number, detail: string): string {
     case 404:
       return `Model bulunamadı veya artık kullanılamıyor. Ayarlar'dan başka bir model seçin.${extra}`;
     case 429:
-      return `Çok fazla istek gönderildi. Kısa bir süre bekleyip tekrar deneyin.${extra}`;
+      if (/rate-limited upstream|upstream_provider_shared_pool/i.test(d)) {
+        return `Bu modelin sağlayıcısı şu anda dolu (sizin kotanız değil). Yaklaşık 1-2 dakika bekleyin ya da başka bir model seçin; uygulama otomatik olarak başka bir ücretsiz modele geçiyor.${extra}`;
+      }
+      if (/free-models-per-day/i.test(d)) {
+        return 'Ücretsiz model günlük kotası doldu. 00:00 UTC (Türkiye saatiyle 03:00) sıfırlanır veya Ayarlar > API Anahtarı bölümüne kendi OpenRouter anahtarınızı ekleyin.';
+      }
+      return `Ücretsiz modeller dakikada en fazla 20 istek kabul eder. 1 dakika bekleyip tekrar deneyin (günlük kota 00:00 UTC'de sıfırlanır).${extra}`;
     default:
       if (status >= 500) return `Sağlayıcı geçici olarak yanıt vermiyor. Biraz sonra tekrar deneyin.${extra}`;
       return `İstek başarısız oldu (${status})${d ? `: ${d}` : ''}`;
@@ -245,6 +258,23 @@ async function responseDetail(res: Response): Promise<string> {
   } catch {
     return raw.slice(0, 240);
   }
+}
+
+function isRateLimitDetail(detail: string): boolean {
+  return /rate-limited upstream|upstream_provider_shared_pool|free-models-per-(min|day)|rate limit exceeded/i.test(detail);
+}
+
+/** Sunucunun verdiği bekleme süresini (ms) döndürür; yoksa null. */
+function retryDelayMs(res: Response): number | null {
+  const ra = Number(res.headers.get('retry-after'));
+  if (Number.isFinite(ra) && ra > 0) return Math.min(ra, 60) * 1000;
+  const resetRaw = Number(res.headers.get('x-ratelimit-reset'));
+  if (Number.isFinite(resetRaw) && resetRaw > 0) {
+    const resetMs = resetRaw < 1e12 ? resetRaw * 1000 : resetRaw;
+    const wait = resetMs - Date.now();
+    if (wait > 0) return Math.min(wait, 60_000);
+  }
+  return null;
 }
 
 interface LadderStep {
@@ -338,12 +368,20 @@ async function requestCompletion(opts: {
     lastDetail = detail;
     if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-    if (res.status === 429 && transientRetries < 1) {
-      transientRetries++;
-      const retryAfter = Number(res.headers.get('retry-after'));
-      const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 6) * 1000 : 1800;
-      await delay(waitMs, opts.signal);
-      continue;
+    if (res.status === 429) {
+      // OpenRouter'ın kendi dakikalık kotasıysa sıfırlanma anına kadar bekle.
+      if (transientRetries < 1 && !/rate-limited upstream/i.test(detail)) {
+        transientRetries++;
+        await delay(retryDelayMs(res) ?? 15_000, opts.signal);
+        continue;
+      }
+      // Sağlayıcı kısıtıysa aynı modeli yeniden dövme; üst katman başka modele geçsin.
+      throw apiError(429, detail);
+    }
+    // Bazı sağlayıcılar üst akış kısıtını 400 içinde "Provider returned error" olarak döndürür.
+    // Araç/parametre basamaklarını tüketmeden doğrudan model değişimine bırak.
+    if ((res.status === 400 || res.status === 422) && isRateLimitDetail(detail)) {
+      throw apiError(429, detail);
     }
     // Ücretsiz modellerde sağlayıcı geçici 502/503 döndürebilir; kısa bekleyip dene.
     if (res.status >= 502 && res.status <= 504 && transientRetries < 2) {
@@ -396,7 +434,8 @@ async function readCompletion(
         const msg = json.error.message;
         const raw = json.error.metadata?.raw;
         const detail = raw && raw !== msg ? `${msg} · ${cleanDetail(raw, 200)}` : msg;
-        throw apiError(json.error.code ?? 500, detail);
+        const code = isRateLimitDetail(detail) ? 429 : (json.error.code ?? 500);
+        throw apiError(code, detail);
       }
       const delta = json.choices?.[0]?.delta;
       if (!delta) continue;
@@ -437,15 +476,20 @@ const MAX_MODEL_FALLBACKS = 3;
 
 /** Araç destekli ücretsiz modelleri önce deneyecek şekilde aday sırası üretir. */
 function modelCandidates(current: string): string[] {
+  const penalty = (id: string) => (isModelRateLimited(id) ? 2 : isModelToolsBroken(id) ? 1 : 0);
   const others = [...allowedModelIds]
-    .filter((id) => id !== current && modelSupports(id, 'tools') && !isModelToolsBroken(id))
+    .filter((id) => id !== current && modelSupports(id, 'tools'))
     .sort((a, b) => {
+      const pa = penalty(a);
+      const pb = penalty(b);
+      if (pa !== pb) return pa - pb;
       const score = (id: string) =>
         /^google\/gemma-4-(31b|26b)-it:free$/.test(id) ? 0 : /gemma|nemotron-3\.5/i.test(id) ? 1 : 2;
       return score(a) - score(b) || a.localeCompare(b);
-    });
-  // Geçmişte araçları reddeden model en sona; böylece araştırma yeniden çalışır.
-  return isModelToolsBroken(current)
+    })
+    .filter((id) => penalty(id) === 0);
+  // Kısıtlı/araç reddeden modeller en sona; böylece araştırma yeniden çalışır.
+  return penalty(current) > 0
     ? [...others.slice(0, MAX_MODEL_FALLBACKS), current]
     : [current, ...others.slice(0, MAX_MODEL_FALLBACKS)];
 }
@@ -537,7 +581,9 @@ export async function streamChat(opts: {
     model = candidate;
     if (i > 0) {
       callbacks.onReset?.();
-      markModelToolsBroken(candidates[i - 1]);
+      const prev = candidates[i - 1];
+      if (lastError instanceof OpenRouterError && lastError.status === 429) markModelRateLimited(prev);
+      else markModelToolsBroken(prev);
     }
     try {
       await runWithModel(candidate);
@@ -548,7 +594,8 @@ export async function streamChat(opts: {
     } catch (err) {
       lastError = err;
       const isRetryableModelError =
-        err instanceof OpenRouterError && (err.status === 400 || err.status === 422 || err.status === 404);
+        err instanceof OpenRouterError &&
+        (err.status === 400 || err.status === 422 || err.status === 404 || err.status === 429);
       if (!isRetryableModelError || i === candidates.length - 1) throw err;
     }
   }
