@@ -64,7 +64,7 @@ export function PresentationModal({
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 className="text-lg font-semibold text-white">Hazır şablonlu sunum</h2>
-            <p className="mt-1 text-xs text-white/50">Dolu dolu slayt metni, konuşmacı notları ve .pptx çıktısı. Tamamen ücretsiz.</p>
+            <p className="mt-1 text-xs text-white/50">Dolu dolu slayt metni, konuşmacı notları ve .pptx çıktısı.</p>
           </div>
           <button
             onClick={() => !busy && onClose()}

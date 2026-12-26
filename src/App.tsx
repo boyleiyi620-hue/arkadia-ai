@@ -67,6 +67,8 @@ export default function App() {
   const [voiceSupported] = useState(() => isVoiceSupported());
   const voiceSessionRef = useRef<VoiceSession | null>(null);
   const voiceBaseRef = useRef('');
+  const voiceShouldSendRef = useRef(false);
+  const voiceFinishedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -419,6 +421,8 @@ export default function App() {
       return;
     }
     voiceBaseRef.current = input;
+    voiceShouldSendRef.current = true;
+    voiceFinishedRef.current = false;
     const session = createVoiceSession({
       lang: 'tr-TR',
       onStart: () => setVoiceListening(true),
@@ -432,10 +436,7 @@ export default function App() {
         setError(msg);
         if (settings.soundEnabled) playError();
       },
-      onEnd: () => {
-        setVoiceListening(false);
-        voiceSessionRef.current = null;
-      },
+      onEnd: () => finishVoice(voiceShouldSendRef.current),
     });
     if (!session) {
       setError('Sesli giriş başlatılamadı.');
@@ -445,19 +446,29 @@ export default function App() {
     session.start();
   }
 
-  function endVoice(send: boolean) {
-    const session = voiceSessionRef.current;
-    if (!session) return;
-    session.stop();
+  function finishVoice(send: boolean) {
+    if (voiceFinishedRef.current) return;
+    voiceFinishedRef.current = true;
     voiceSessionRef.current = null;
     setVoiceListening(false);
     if (send) {
       // Konuşma tanımanın son parçası biraz gecikmeli gelebilir; kısa bir bekleme ile gönder.
       window.setTimeout(() => {
         const text = inputRef.current.trim();
-        if (text) void handleSend(text);
-      }, 250);
+        if (text && text !== voiceBaseRef.current.trim()) void handleSend(text);
+      }, 180);
     }
+  }
+
+  function endVoice(send: boolean) {
+    voiceShouldSendRef.current = send;
+    const session = voiceSessionRef.current;
+    if (!session) {
+      finishVoice(send);
+      return;
+    }
+    session.stop();
+    window.setTimeout(() => finishVoice(send), 400);
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
