@@ -1,14 +1,30 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { SettingsModal } from './components/SettingsModal';
 import { MessageBubble } from './components/MessageBubble';
 import { Logo } from './components/Logo';
 import { useStore } from './store/useStore';
-import { streamChat, fetchFreeModels, isFreeModel } from './lib/openrouter';
+import { streamChat, fetchFreeModels, isAllowedModel, modelLabelForId } from './lib/openrouter';
 import { identityReply } from './lib/identity';
 import { playError, playReceive, playSend } from './lib/sound';
-import { uid } from './lib/storage';
-import type { Message } from './lib/types';
+import { flushChats, uid } from './lib/storage';
+import { ARKADIA_SYSTEM_PROMPT } from './lib/prompt';
+import type { Chat, Message } from './lib/types';
+
+const SUGGESTIONS = [
+  { text: 'Bana kuantum fiziğini basitçe anlat', hint: 'Öğren' },
+  { text: 'Bugün verimli olmam için bir plan yap', hint: 'Planla' },
+  { text: 'Kısa bir bilim kurgu fikri yaz', hint: 'Üret' },
+  { text: 'Seni kim yaptı?', hint: 'Tanış' },
+];
+
+function messagesForModel(chat: Chat): { role: 'user' | 'assistant' | 'system'; content: string }[] {
+  const history = chat.messages
+    .filter((m) => m.content.trim().length > 0 && !m.error && m.role !== 'system')
+    .slice(-24)
+    .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
+  return [{ role: 'system', content: ARKADIA_SYSTEM_PROMPT }, ...history];
+}
 
 export default function App() {
   const settings = useStore((s) => s.settings);
@@ -26,51 +42,223 @@ export default function App() {
   const models = useStore((s) => s.models);
   const setModels = useStore((s) => s.setModels);
   const setModelsError = useStore((s) => s.setModelsError);
+  const updateAvailable = useStore((s) => s.updateAvailable);
+  const applyUpdate = useStore((s) => s.applyUpdate);
 
   const [input, setInput] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine);
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const [showJump, setShowJump] = useState(false);
 
   const currentChat = useMemo(() => chats.find((c) => c.id === currentChatId) ?? null, [chats, currentChatId]);
+  const modelLabel = modelLabelForId(settings.model, models);
 
+  // İlk açılışta boş sohbet oluştur / mevcut sohbeti seç
   useEffect(() => {
-    // İlk açılışta sohbet yoksa oluştur
     if (!currentChatId) {
       if (chats.length > 0) selectChat(chats[0].id);
       else newChat();
     }
   }, [currentChatId, chats, selectChat, newChat]);
 
+  // Model listesini arka planda tazele
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [currentChat?.messages, streamingMessageId]);
-
-  // Modelleri arka planda yükle (ücretsiz filtreli)
-  useEffect(() => {
-    if (models.length > 0) return;
-    fetchFreeModels(settings.apiKey || undefined)
-      .then((list) => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const list = await fetchFreeModels(settings.apiKey || undefined);
+        if (cancelled) return;
         setModels(list);
-        if (list.length > 0 && (!settings.model || !list.some((m) => m.id === settings.model))) {
+        const latest = useStore.getState().settings;
+        if (list.length > 0 && (!latest.model || !list.some((m) => m.id === latest.model))) {
           useStore.getState().setSettings({ model: list[0].id });
         }
-      })
-      .catch((e) => setModelsError(e instanceof Error ? e.message : 'Model listesi yüklenemedi'));
+      } catch (e) {
+        if (!cancelled) setModelsError(e instanceof Error ? e.message : 'Model listesi alınamadı');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  function ensureModelIsFree(modelId: string): boolean {
-    // UI zaten sadece ücretsizleri gösterir; ek güvenlik katmanı.
-    if (!modelId) return false;
-    const m = models.find((x) => x.id === modelId);
-    if (m) return isFreeModel(m);
-    // Liste henüz yoksa en azından :free sonekini kabul etme riski yerine,
-    // sadece bilinen ücretsiz listedeki modellere izin veriyoruz.
-    // Liste boşsa kullanıcıyı ayarlara yönlendireceğiz.
-    return modelId.endsWith(':free');
+  // Çevrimiçi / çevrimdışı durumu
+  useEffect(() => {
+    const on = () => setOnline(true);
+    const off = () => setOnline(false);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
+    return () => {
+      window.removeEventListener('online', on);
+      window.removeEventListener('offline', off);
+    };
+  }, []);
+
+  // Sohbet değişince en alta in
+  useEffect(() => {
+    stickToBottomRef.current = true;
+    setShowJump(false);
+    const id = window.requestAnimationFrame(() => {
+      bottomRef.current?.scrollIntoView({ block: 'end' });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [currentChatId]);
+
+  // Akış sırasında yalnızca kullanıcı en alttaysa otomatik kaydır
+  useEffect(() => {
+    if (stickToBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ block: 'end', behavior: isStreaming ? 'auto' : 'smooth' });
+    }
+  }, [currentChat?.messages, isStreaming]);
+
+  // Kısayollar
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        newChat();
+        window.setTimeout(() => textareaRef.current?.focus(), 30);
+      }
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [newChat]);
+
+  // Sekme başlığı
+  useEffect(() => {
+    const title = currentChat && currentChat.messages.length > 0 ? currentChat.title : 'Arkadia';
+    document.title = `${title} · Arkadia`;
+  }, [currentChat]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => flushChats();
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
+  function handleScroll(e: React.UIEvent<HTMLElement>) {
+    const el = e.currentTarget;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    stickToBottomRef.current = near;
+    setShowJump(!near);
   }
+
+  function jumpToBottom() {
+    stickToBottomRef.current = true;
+    setShowJump(false);
+    bottomRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  }
+
+  const startAssistant = useCallback(
+    async (chatId: string) => {
+      const state = useStore.getState();
+      const chat = state.chats.find((c) => c.id === chatId);
+      const currentSettings = state.settings;
+      if (!chat) return;
+
+      const failPreflight = (message: string, openSettings: boolean) => {
+        addMessage(chatId, {
+          id: uid(),
+          role: 'assistant',
+          content: message,
+          createdAt: Date.now(),
+          model: currentSettings.model || 'arkadia',
+          error: true,
+        });
+        setError(message);
+        if (currentSettings.soundEnabled) playError();
+        if (openSettings) setSettingsOpen(true);
+        flushChats();
+      };
+
+      if (!navigator.onLine) {
+        failPreflight('İnternet bağlantısı yok. Bağlantı geldiğinde tekrar deneyin.', false);
+        return;
+      }
+      if (!currentSettings.apiKey.trim()) {
+        failPreflight('OpenRouter API anahtarı yok. Ayarlar\'dan anahtarınızı girin.', true);
+        return;
+      }
+      if (!currentSettings.model) {
+        failPreflight('Model seçilmedi. Ayarlar\'dan bir model seçin.', true);
+        return;
+      }
+      if (!isAllowedModel(currentSettings.model)) {
+        failPreflight('Seçilen model şu anda kullanılamıyor. Ayarlar\'dan farklı bir model seçin.', true);
+        return;
+      }
+
+      const assistantId = uid();
+      const assistantMsg: Message = {
+        id: assistantId,
+        role: 'assistant',
+        content: '',
+        reasoning: '',
+        createdAt: Date.now(),
+        model: currentSettings.model,
+      };
+      addMessage(chatId, assistantMsg);
+      setStreaming(true, assistantId);
+      setError(null);
+      stickToBottomRef.current = true;
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      try {
+        await streamChat({
+          apiKey: currentSettings.apiKey.trim(),
+          model: currentSettings.model,
+          messages: messagesForModel(chat),
+          signal: controller.signal,
+          callbacks: {
+            onReasoning: (delta) => {
+              const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
+              updateMessage(chatId, assistantId, { reasoning: (cur?.reasoning || '') + delta });
+            },
+            onToken: (delta) => {
+              const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
+              updateMessage(chatId, assistantId, { content: (cur?.content || '') + delta });
+            },
+            onDone: ({ content, reasoning }) => {
+              updateMessage(chatId, assistantId, { content, reasoning, stopped: false });
+              if (currentSettings.soundEnabled) playReceive();
+            },
+          },
+        });
+
+        const final = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
+        if (!final?.content && !final?.reasoning) {
+          updateMessage(chatId, assistantId, { content: 'Yanıt alınamadı. Farklı bir model deneyebilirsiniz.', error: true });
+          setError('Yanıt alınamadı. Farklı bir model deneyebilirsiniz.');
+        }
+      } catch (e) {
+        if ((e as Error).name === 'AbortError') {
+          const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
+          updateMessage(chatId, assistantId, {
+            content: cur?.content?.trim() ? cur.content : 'Yanıt durduruldu.',
+            stopped: true,
+            error: false,
+          });
+        } else {
+          const msg = e instanceof Error ? e.message : 'Bilinmeyen bir hata oluştu.';
+          setError(msg);
+          updateMessage(chatId, assistantId, { content: msg, error: true, stopped: false });
+          if (currentSettings.soundEnabled) playError();
+        }
+      } finally {
+        setStreaming(false, null);
+        abortRef.current = null;
+        flushChats();
+      }
+    },
+    [addMessage, setError, setSettingsOpen, setStreaming, updateMessage],
+  );
 
   async function handleSend() {
     const text = input.trim();
@@ -83,114 +271,37 @@ export default function App() {
     const userMsg: Message = { id: uid(), role: 'user', content: text, createdAt: Date.now() };
     addMessage(chatId, userMsg);
     setInput('');
-    if (textareaRef.current) textareaRef.current.style.height = 'auto';
+    stickToBottomRef.current = true;
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+      textareaRef.current.focus();
+    }
     if (settings.soundEnabled) playSend();
 
-    // Kimlik sorusu: yerel, garantili cevap
+    // Kimlik sorusu: modelden bağımsız, garantili yerel yanıt
     const identity = identityReply(text);
     if (identity) {
-      const aiMsg: Message = { id: uid(), role: 'assistant', content: identity, createdAt: Date.now(), model: 'arkadia-core' };
+      const aiMsg: Message = {
+        id: uid(),
+        role: 'assistant',
+        content: identity,
+        createdAt: Date.now(),
+        model: 'arkadia-core',
+      };
       addMessage(chatId, aiMsg);
       if (settings.soundEnabled) playReceive();
       return;
     }
 
-    if (!settings.apiKey.trim()) {
-      setError('OpenRouter API anahtarı yok. Ayarlar\'dan anahtarınızı girin (anahtar sadece bu cihazda saklanır).');
-      if (settings.soundEnabled) playError();
-      setSettingsOpen(true);
-      return;
-    }
-    if (!settings.model) {
-      setError('Model seçilmedi. Ayarlar\'dan ücretsiz bir model seçin.');
-      if (settings.soundEnabled) playError();
-      setSettingsOpen(true);
-      return;
-    }
-    if (models.length > 0 && !ensureModelIsFree(settings.model)) {
-      setError('Seçilen model ücretsiz değil. Lütfen Ayarlar\'dan ücretsiz bir model seçin.');
-      if (settings.soundEnabled) playError();
-      setSettingsOpen(true);
-      return;
-    }
+    await startAssistant(chatId);
+  }
 
-    const assistantId = uid();
-    const assistantMsg: Message = {
-      id: assistantId,
-      role: 'assistant',
-      content: '',
-      reasoning: '',
-      createdAt: Date.now(),
-      model: settings.model,
-    };
-    addMessage(chatId, assistantMsg);
-    setStreaming(true, assistantId);
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    // Sohbet geçmişini hazırla
-    const history = (useStore.getState().chats.find((c) => c.id === chatId)?.messages ?? [])
-      .filter((m) => m.id !== assistantId)
-      .map((m) => ({ role: m.role, content: m.content }));
-
-    const messages: { role: 'user' | 'assistant' | 'system'; content: string }[] = [];
-    if (settings.systemPrompt.trim()) messages.push({ role: 'system', content: settings.systemPrompt.trim() });
-    // son mesajları sınırla (basit bağlam limiti)
-    const trimmed = history.slice(-24);
-    for (const m of trimmed) {
-      if (m.role === 'user' || m.role === 'assistant' || m.role === 'system') {
-        messages.push({ role: m.role, content: m.content });
-      }
-    }
-
-    let gotAny = false;
-    try {
-      await streamChat({
-        apiKey: settings.apiKey.trim(),
-        model: settings.model,
-        messages,
-        signal: controller.signal,
-        callbacks: {
-          onReasoning: (delta) => {
-            gotAny = true;
-            const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
-            updateMessage(chatId!, assistantId, { reasoning: (cur?.reasoning || '') + delta });
-          },
-          onToken: (delta) => {
-            gotAny = true;
-            const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
-            updateMessage(chatId!, assistantId, { content: (cur?.content || '') + delta });
-          },
-          onDone: ({ content, reasoning }) => {
-            updateMessage(chatId!, assistantId, { content, reasoning });
-            if (settings.soundEnabled) playReceive();
-          },
-          onError: (err) => { throw err; },
-        },
-      });
-      // onDone zaten çağrıldı; yine de boşsa bilgi ver
-      const final = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
-      if (!final?.content && !final?.reasoning) {
-        updateMessage(chatId!, assistantId, { content: 'Yanıt alınamadı. Model veya anahtar ayarlarını kontrol edin.' });
-      }
-    } catch (e) {
-      if ((e as Error).name === 'AbortError') {
-        const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
-        if (!cur?.content) updateMessage(chatId!, assistantId, { content: cur?.reasoning ? '(durduruldu)' : 'Yanıt durduruldu.' });
-      } else {
-        const msg = e instanceof Error ? e.message : 'Bilinmeyen hata';
-        setError(msg);
-        updateMessage(chatId!, assistantId, { content: `Hata: ${msg}` });
-        if (settings.soundEnabled) playError();
-      }
-    } finally {
-      setStreaming(false, null);
-      abortRef.current = null;
-      if (!gotAny) {
-        // no-op
-      }
-    }
+  async function handleRegenerate(messageId: string) {
+    const state = useStore.getState();
+    if (state.isStreaming || !state.currentChatId) return;
+    state.truncateFrom(state.currentChatId, messageId);
+    setError(null);
+    await startAssistant(state.currentChatId);
   }
 
   function handleStop() {
@@ -198,90 +309,172 @@ export default function App() {
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void handleSend();
     }
   }
 
-  const suggestions = [
-    'Bana kuantum fiziğini basitçe anlat',
-    'Bugün verimli olmam için bir plan yap',
-    'Kısa bir bilim kurgu fikri yaz',
-    'Seni kim yaptı?',
-  ];
+  const messages = currentChat?.messages ?? [];
+  const lastAssistantId = [...messages].reverse().find((m) => m.role === 'assistant')?.id;
+  const lastMessage = messages[messages.length - 1];
+  const canRegenerateLast = lastMessage?.role === 'assistant' && lastMessage.id === lastAssistantId && lastMessage.model !== 'arkadia-core';
 
   return (
-    <div className="flex h-full bg-[#0a0a0a] text-white">
+    <div className="flex h-[100dvh] overflow-hidden bg-[#0a0a0a] text-white">
       <Sidebar />
+
       <div className="relative flex min-w-0 flex-1 flex-col">
         <div className="bg-grid pointer-events-none absolute inset-0 opacity-40" />
 
         {/* Header */}
-        <header className="relative z-10 flex items-center justify-between gap-3 border-b border-white/10 bg-[#0a0a0a]/80 px-4 py-3 backdrop-blur">
-          <div className="flex items-center gap-3">
-            <button className="rounded-md p-2 text-white/70 hover:bg-white/10 hover:text-white lg:hidden" onClick={() => setSidebarOpen(true)} aria-label="Menüyü aç">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        <header className="relative z-10 flex items-center justify-between gap-2 border-b border-white/10 bg-[#0a0a0a]/85 px-3 py-2.5 backdrop-blur sm:gap-3 sm:px-4 sm:py-3">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+            <button
+              className="shrink-0 rounded-lg p-2 text-white/70 hover:bg-white/10 hover:text-white lg:hidden"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Menüyü aç"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
             </button>
-            <div className="hidden sm:block"><Logo size={30} animated={isStreaming} /></div>
-            <div>
+            <span className="hidden shrink-0 sm:inline-flex">
+              <Logo size={32} animated={isStreaming} />
+            </span>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="text-sm font-semibold tracking-[0.18em] text-white">ARKADIA</h1>
-                <span className={`inline-block h-1.5 w-1.5 rounded-full ${isStreaming ? 'bg-white animate-pulse' : 'bg-emerald-400'}`} />
+                <span
+                  className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                    !online ? 'bg-amber-400' : isStreaming ? 'animate-pulse bg-white' : 'bg-emerald-400'
+                  }`}
+                />
+                {!online ? <span className="text-[10px] text-amber-300/80">çevrimdışı</span> : null}
               </div>
-              <p className="text-[11px] text-white/40">{isStreaming ? 'düşünüyor / yazıyor…' : (settings.model ? settings.model : 'ücretsiz model seçin')}</p>
+              <p className="max-w-[150px] truncate text-[11px] text-white/40 sm:max-w-[360px]" title={modelLabel}>
+                {isStreaming ? 'düşünüyor / yazıyor…' : modelLabel}
+              </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <button onClick={() => newChat()} className="hidden rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/70 hover:bg-white/5 hover:text-white sm:inline-flex">Yeni sohbet</button>
-            <button onClick={() => setSettingsOpen(true)} className="rounded-lg border border-white/10 px-3 py-1.5 text-xs text-white/70 hover:bg-white/5 hover:text-white">Ayarlar</button>
+
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <button
+              onClick={() => newChat()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-2 text-xs text-white/70 hover:bg-white/5 hover:text-white sm:px-3"
+              aria-label="Yeni sohbet"
+              title="Yeni sohbet (Ctrl/⌘+K)"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M12 5v14M5 12h14" /></svg>
+              <span className="hidden sm:inline">Yeni sohbet</span>
+            </button>
+            <button
+              onClick={() => setSettingsOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-2 text-xs text-white/70 hover:bg-white/5 hover:text-white sm:px-3"
+              aria-label="Ayarlar"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" /><path d="M19.4 15a1 1 0 0 0 .2 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1 1 0 0 0-1.8.2 1 1 0 0 0-.2.6V21a2 2 0 0 1-4 0v-.1a1 1 0 0 0-1.8-.2 1 1 0 0 0-1.8-.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1 1 0 0 0-.2-1.8 1 1 0 0 0-.6-.2H3a2 2 0 0 1 0-4h.1a1 1 0 0 0 .2-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1 1 0 0 0 1.8-.2 1 1 0 0 0 .2-.6V3a2 2 0 0 1 4 0v.1a1 1 0 0 0 1.8.2 1 1 0 0 0 1.8.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1 1 0 0 0 .2 1.8 1 1 0 0 0 .6.2H21a2 2 0 0 1 0 4h-.1a1 1 0 0 0-.5.2Z" /></svg>
+              <span className="hidden sm:inline">Ayarlar</span>
+            </button>
           </div>
         </header>
 
+        {/* Güncelleme bildirimi */}
+        {updateAvailable ? (
+          <div className="relative z-10 flex items-center justify-between gap-3 border-b border-white/10 bg-white/[0.06] px-4 py-2 text-xs text-white/80">
+            <span>Arkadia'nın yeni bir sürümü hazır.</span>
+            <button
+              onClick={() => applyUpdate?.()}
+              className="rounded-md bg-white px-2.5 py-1 text-[11px] font-medium text-black hover:bg-white/90"
+            >
+              Güncelle
+            </button>
+          </div>
+        ) : null}
+
         {/* Messages */}
-        <main className="relative z-10 flex-1 overflow-auto">
-          {!currentChat || currentChat.messages.length === 0 ? (
-            <div className="mx-auto flex h-full max-w-3xl flex-col items-center justify-center px-6 py-16 text-center">
-              <div className="glow-ring mb-6 rounded-full p-4">
-                <Logo size={88} animated={isStreaming} />
+        <main ref={undefined} onScroll={handleScroll} className="relative z-10 flex-1 overflow-y-auto overscroll-contain">
+          {!currentChat || messages.length === 0 ? (
+            <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-5 py-10 text-center sm:px-6 sm:py-14">
+              <div className="relative mb-6">
+                <div className="glow-ring rounded-2xl p-3">
+                  <Logo size={72} animated={isStreaming} />
+                </div>
               </div>
-              <p className="text-[11px] uppercase tracking-[0.35em] text-white/35">Yapay Zekâ Arayüzü</p>
+              <p className="text-[10px] uppercase tracking-[0.35em] text-white/35 sm:text-[11px]">Yapay Zekâ Arayüzü</p>
               <h2 className="mt-3 text-3xl font-semibold tracking-tight text-white sm:text-4xl">Merhaba, ben Arkadia.</h2>
               <p className="mt-3 max-w-lg text-sm leading-7 text-white/55">
                 Düşünürüm, yanıtlarım ve sürecimi sana gösteririm. Başlamak için bir şey yaz ya da aşağıdan seç.
               </p>
-              <div className="mt-8 grid w-full max-w-2xl gap-2 sm:grid-cols-2">
-                {suggestions.map((s) => (
-                  <button key={s} onClick={() => { setInput(s); textareaRef.current?.focus(); }} className="rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 text-left text-sm text-white/75 hover:bg-white/[0.07] hover:text-white">
-                    {s}
+              <div className="mt-7 grid w-full max-w-2xl gap-2 sm:mt-8 sm:grid-cols-2">
+                {SUGGESTIONS.map((s) => (
+                  <button
+                    key={s.text}
+                    onClick={() => {
+                      setInput(s.text);
+                      textareaRef.current?.focus();
+                    }}
+                    className="group flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 text-left text-sm text-white/75 transition-colors hover:border-white/20 hover:bg-white/[0.07] hover:text-white"
+                  >
+                    <span>{s.text}</span>
+                    <span className="shrink-0 rounded-md border border-white/10 px-2 py-0.5 text-[10px] uppercase tracking-wider text-white/30 transition-colors group-hover:text-white/50">
+                      {s.hint}
+                    </span>
                   </button>
                 ))}
               </div>
-              {!settings.apiKey && (
-                <p className="mt-8 text-xs text-amber-300/80">OpenRouter API anahtarı girilmedi. <button onClick={() => setSettingsOpen(true)} className="underline underline-offset-2">Ayarlar</button>'dan ekleyebilirsiniz (anahtar sadece bu cihazda kalır).</p>
-              )}
+              {!settings.apiKey.trim() ? (
+                <p className="mt-7 text-xs text-amber-200/75">
+                  OpenRouter API anahtarı eklenmedi.{' '}
+                  <button onClick={() => setSettingsOpen(true)} className="underline underline-offset-2 hover:text-amber-100">
+                    Ayarlar
+                  </button>
+                  'dan ekleyebilirsin.
+                </p>
+              ) : null}
             </div>
           ) : (
-            <div className="mx-auto flex max-w-4xl flex-col gap-6 px-4 py-8">
-              {currentChat.messages.map((m) => (
-                <MessageBubble key={m.id} msg={m} isStreaming={isStreaming && streamingMessageId === m.id} />
+            <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-3 py-6 sm:px-4 sm:py-8" role="log" aria-label="Sohbet">
+              {messages.map((m) => (
+                <MessageBubble
+                  key={m.id}
+                  msg={m}
+                  isStreaming={isStreaming && streamingMessageId === m.id}
+                  showThinking={settings.showThinking}
+                  canRegenerate={canRegenerateLast && m.id === lastAssistantId}
+                  onRegenerate={() => void handleRegenerate(m.id)}
+                />
               ))}
               <div ref={bottomRef} />
             </div>
           )}
         </main>
 
+        {showJump && messages.length > 0 ? (
+          <button
+            onClick={jumpToBottom}
+            className="absolute bottom-28 right-4 z-20 flex h-9 w-9 items-center justify-center rounded-full border border-white/15 bg-[#1a1a1a] text-white/70 shadow-lg hover:bg-[#242424] hover:text-white"
+            aria-label="En alta in"
+            title="En alta in"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M12 5v14M6 13l6 6 6-6" /></svg>
+          </button>
+        ) : null}
+
         {/* Error */}
-        {error && (
-          <div className="relative z-10 mx-auto w-full max-w-4xl px-4 pb-2">
-            <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">{error}</div>
+        {error ? (
+          <div className="relative z-10 mx-auto w-full max-w-4xl px-3 pb-2 sm:px-4">
+            <div className="flex items-start justify-between gap-3 rounded-xl border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-100/90" role="alert">
+              <span className="min-w-0 break-words">{error}</span>
+              <button onClick={() => setError(null)} className="shrink-0 rounded p-0.5 text-red-200/60 hover:text-red-100" aria-label="Hatayı kapat">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+              </button>
+            </div>
           </div>
-        )}
+        ) : null}
 
         {/* Composer */}
-        <div className="relative z-10 border-t border-white/10 bg-[#0a0a0a]/90 px-4 py-4 backdrop-blur">
+        <div className="relative z-10 border-t border-white/10 bg-[#0a0a0a]/90 px-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-3 backdrop-blur sm:px-4 sm:pb-4 sm:pt-4">
           <div className="mx-auto max-w-4xl">
-            <div className="flex items-end gap-2 rounded-2xl border border-white/10 bg-[#141414] p-2 focus-within:border-white/25 glow-ring">
+            <div className="glow-ring flex items-end gap-2 rounded-2xl border border-white/10 bg-[#141414] p-2 focus-within:border-white/25">
               <textarea
                 ref={textareaRef}
                 value={input}
@@ -293,22 +486,34 @@ export default function App() {
                 onKeyDown={handleKeyDown}
                 placeholder="Arkadia'ya bir şey yaz…"
                 rows={1}
+                aria-label="Mesaj"
                 className="max-h-[180px] min-h-[44px] flex-1 resize-none bg-transparent px-2 py-2.5 text-sm text-white placeholder:text-white/30 outline-none"
-                disabled={false}
               />
               {isStreaming ? (
-                <button onClick={handleStop} className="mb-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20" aria-label="Durdur" title="Durdur">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
+                <button
+                  onClick={handleStop}
+                  className="mb-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white/10 text-white hover:bg-white/20"
+                  aria-label="Yanıtı durdur"
+                  title="Durdur"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5" /></svg>
                 </button>
               ) : (
-                <button onClick={() => void handleSend()} disabled={!input.trim()} className="mb-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-black hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-40" aria-label="Gönder" title="Gönder">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M12 19V5M12 5l-6 6M12 5l6 6"/></svg>
+                <button
+                  onClick={() => void handleSend()}
+                  disabled={!input.trim()}
+                  className="mb-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-black transition-colors hover:bg-white/90 disabled:cursor-not-allowed disabled:opacity-35"
+                  aria-label="Mesaj gönder"
+                  title="Gönder"
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8"><path d="M12 19V5M12 5l-6 6M12 5l6 6" /></svg>
                 </button>
               )}
             </div>
             <div className="mt-2 flex items-center justify-between gap-3 px-1 text-[10px] text-white/30">
-              <span>Enter gönderir · Shift+Enter yeni satır</span>
-              <span>Arkadia yanlış yapabilir. Önemli bilgileri kontrol edin.</span>
+              <span className="hidden sm:inline">Enter gönderir · Shift+Enter yeni satır</span>
+              <span className="text-right sm:hidden">Arkadia yanlış yapabilir.</span>
+              <span className="hidden text-right sm:inline">Arkadia yanlış yapabilir. Önemli bilgileri kontrol et.</span>
             </div>
           </div>
         </div>

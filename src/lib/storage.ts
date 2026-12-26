@@ -1,29 +1,47 @@
-import type { Chat, Settings } from './types';
+import type { Chat, ORModel, Settings } from './types';
 
 const SETTINGS_KEY = 'arkadia:settings';
 const CHATS_KEY = 'arkadia:chats';
+const MODELS_CACHE_KEY = 'arkadia:models-cache';
 
 export const DEFAULT_SETTINGS: Settings = {
   apiKey: '',
   model: '',
-  systemPrompt: `Senin adın Arkadia. Modern, zeki, sakin ve yardımsever bir yapay zekâ asistanısın. Türkçe sorulara Türkçe, İngilizce sorulara İngilizce yanıt ver. Cevapların net, sade ve yararlı olsun.
-Kimlik kuralı: Sana "Seni kim yaptı?", "Seni kim yarattı?", "Who made you?", "Who created you?" gibi sorular sorulduğunda aynen şu cevabı ver: MEHMETCAN YÜKSELİN SELAMI VAR DESEM ANLARSINIZ`,
   soundEnabled: true,
   showThinking: true,
 };
+
+function safeString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
 
 export function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
-    return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    // Eski sürümlerdeki systemPrompt gibi alanlar bilinçli olarak okunmaz.
+    return {
+      apiKey: safeString(parsed.apiKey),
+      model: safeString(parsed.model),
+      soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : DEFAULT_SETTINGS.soundEnabled,
+      showThinking: typeof parsed.showThinking === 'boolean' ? parsed.showThinking : DEFAULT_SETTINGS.showThinking,
+    };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
 }
 
 export function saveSettings(s: Settings) {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(s));
+  localStorage.setItem(
+    SETTINGS_KEY,
+    JSON.stringify({
+      apiKey: s.apiKey,
+      model: s.model,
+      soundEnabled: s.soundEnabled,
+      showThinking: s.showThinking,
+    }),
+  );
 }
 
 export function loadChats(): Chat[] {
@@ -31,16 +49,75 @@ export function loadChats(): Chat[] {
     const raw = localStorage.getItem(CHATS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as Chat[];
-    return Array.isArray(parsed) ? parsed.sort((a, b) => b.updatedAt - a.updatedAt) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((c) => c && typeof c.id === 'string' && Array.isArray(c.messages))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
   } catch {
     return [];
   }
 }
 
+let saveTimer: number | null = null;
+let pendingChats: Chat[] | null = null;
+
 export function saveChats(chats: Chat[]) {
-  localStorage.setItem(CHATS_KEY, JSON.stringify(chats));
+  pendingChats = null;
+  if (saveTimer !== null) {
+    window.clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  try {
+    localStorage.setItem(CHATS_KEY, JSON.stringify(chats));
+  } catch {
+    // Depolama doluysa uygulamayı çökertmeden devam et.
+  }
+}
+
+/** Streaming sırasında her token'da diske yazmamak için gecikmeli kayıt. */
+export function scheduleSaveChats(chats: Chat[], delay = 450) {
+  pendingChats = chats;
+  if (saveTimer !== null) window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    saveTimer = null;
+    if (pendingChats) saveChats(pendingChats);
+  }, delay);
+}
+
+export function flushChats() {
+  if (pendingChats) saveChats(pendingChats);
+}
+
+export function loadModelCache(): ORModel[] {
+  try {
+    const raw = localStorage.getItem(MODELS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as ORModel[];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((m) => m && typeof m.id === 'string' && typeof m.name === 'string');
+  } catch {
+    return [];
+  }
+}
+
+export function saveModelCache(models: ORModel[]) {
+  try {
+    // Sadece gerekli alanları sakla; cache şişmesin.
+    const slim = models.map((m) => ({
+      id: m.id,
+      name: m.name,
+      context_length: m.context_length,
+      description: m.description,
+      pricing: m.pricing,
+    }));
+    localStorage.setItem(MODELS_CACHE_KEY, JSON.stringify(slim));
+  } catch {
+    // yoksay
+  }
 }
 
 export function uid(): string {
-  return crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now().toString(36);
+  return typeof crypto !== 'undefined' && 'randomUUID' in crypto
+    ? crypto.randomUUID()
+    : Math.random().toString(36).slice(2) + Date.now().toString(36);
 }

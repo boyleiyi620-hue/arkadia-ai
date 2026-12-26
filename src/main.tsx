@@ -3,17 +3,19 @@ import { createRoot } from 'react-dom/client';
 import './styles/index.css';
 import App from './App';
 import { registerSW } from 'virtual:pwa-register';
+import { useStore } from './store/useStore';
 
-registerSW({
+let updateSW: ((reloadPage?: boolean) => Promise<void>) | undefined;
+
+updateSW = registerSW({
   immediate: true,
   onNeedRefresh() {
-    // Basit otomatik yenileme: yeni SW geldiğinde
-    if (confirm('Arkadia güncellendi. Yenilensin mi?')) {
-      window.location.reload();
-    }
+    useStore.getState().setUpdateAvailable(true, () => {
+      void updateSW?.(true);
+    });
   },
   onOfflineReady() {
-    console.info('[Arkadia] Offline hazır.');
+    console.info('[Arkadia] Çevrimdışı kullanıma hazır.');
   },
 });
 

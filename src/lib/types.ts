@@ -7,6 +7,8 @@ export interface Message {
   reasoning?: string;
   createdAt: number;
   model?: string;
+  stopped?: boolean;
+  error?: boolean;
 }
 
 export interface Chat {
@@ -20,9 +22,17 @@ export interface Chat {
 export interface Settings {
   apiKey: string;
   model: string;
-  systemPrompt: string;
   soundEnabled: boolean;
   showThinking: boolean;
+}
+
+export interface ORModelPricing {
+  prompt?: string;
+  completion?: string;
+  request?: string;
+  image?: string;
+  web_search?: string;
+  internal_reasoning?: string;
 }
 
 export interface ORModel {
@@ -30,5 +40,5 @@ export interface ORModel {
   name: string;
   description?: string;
   context_length?: number;
-  pricing?: { prompt: string; completion: string };
+  pricing?: ORModelPricing;
 }
