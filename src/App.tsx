@@ -213,6 +213,10 @@ export default function App() {
         failPreflight('OpenRouter API anahtarı yok. Ayarlar\'dan anahtarınızı girin.', true);
         return;
       }
+      if (!/^sk-or-/i.test(currentSettings.apiKey.trim())) {
+        failPreflight('OpenRouter API anahtarı "sk-or-" ile başlamalı. Ayarlar\'dan OpenRouter anahtarınızı girin.', true);
+        return;
+      }
       if (!currentSettings.model) {
         failPreflight('Model seçilmedi. Ayarlar\'dan bir model seçin.', true);
         return;

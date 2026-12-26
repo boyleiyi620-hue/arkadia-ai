@@ -140,6 +140,11 @@ export function SettingsModal() {
             <p className="mt-2 text-xs leading-5 text-white/40">
               Anahtarı buraya yapıştırın. Yalnızca bu tarayıcının yerel depolamasında tutulur.
             </p>
+            {settings.apiKey.trim() && !/^sk-or-/i.test(settings.apiKey.trim()) ? (
+              <p className="mt-1.5 text-xs text-amber-300/85">
+                OpenRouter anahtarları &quot;sk-or-&quot; ile başlar; girilen anahtar bu biçimde değil.
+              </p>
+            ) : null}
           </section>
 
           {/* Model */}

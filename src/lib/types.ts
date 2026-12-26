@@ -71,4 +71,5 @@ export interface ORModel {
   description?: string;
   context_length?: number;
   pricing?: ORModelPricing;
+  supported_parameters?: string[];
 }
