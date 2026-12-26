@@ -2,6 +2,7 @@ import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import type { Message } from '../lib/types';
 import { ThinkingPanel } from './ThinkingPanel';
+import { ToolRuns } from './ToolRuns';
 import { Logo } from './Logo';
 
 function CopyButton({ text }: { text: string }) {
@@ -43,14 +44,24 @@ export function MessageBubble({
   showThinking,
   canRegenerate,
   onRegenerate,
+  onMakePdf,
+  pdfBusy,
+  onReadAloud,
+  isSpeaking,
 }: {
   msg: Message;
   isStreaming?: boolean;
   showThinking: boolean;
   canRegenerate?: boolean;
   onRegenerate?: () => void;
+  onMakePdf?: (msg: Message) => void;
+  pdfBusy?: boolean;
+  onReadAloud?: (text: string) => void;
+  isSpeaking?: boolean;
 }) {
   const isUser = msg.role === 'user';
+  const hasTools = (msg.toolRuns?.length ?? 0) > 0 || (msg.attachments?.length ?? 0) > 0;
+
   return (
     <div className={`group flex w-full gap-3 animate-fadeUp ${isUser ? 'justify-end' : 'justify-start'}`}>
       {!isUser && (
@@ -61,6 +72,9 @@ export function MessageBubble({
       <div className={`min-w-0 ${isUser ? 'max-w-[88%] sm:max-w-[72%]' : 'flex-1'}`}>
         {!isUser && showThinking && msg.reasoning ? (
           <ThinkingPanel text={msg.reasoning} live={isStreaming && !msg.content} />
+        ) : null}
+        {!isUser && hasTools ? (
+          <ToolRuns runs={msg.toolRuns ?? []} attachments={msg.attachments ?? []} />
         ) : null}
         <div
           className={`rounded-2xl px-4 py-3 text-sm leading-7 ${
@@ -90,6 +104,35 @@ export function MessageBubble({
         {!isUser && msg.content ? (
           <div className="mt-1.5 flex flex-wrap items-center gap-1 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100">
             <CopyButton text={msg.content} />
+            {onMakePdf ? (
+              <button
+                type="button"
+                onClick={() => onMakePdf(msg)}
+                disabled={pdfBusy || isStreaming}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-white/35 transition-colors hover:bg-white/5 hover:text-white/80 disabled:opacity-30"
+                aria-label="Yanıtı PDF olarak indir"
+                title="Bu yanıtı PDF olarak indir ve gönder"
+              >
+                {pdfBusy ? (
+                  <span className="h-3 w-3 animate-spin rounded-full border border-white/30 border-t-white/80" />
+                ) : (
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M6 3h8l4 4v14H6z" /><path d="M14 3v4h4M9 12h6M9 16h6" /></svg>
+                )}
+                PDF indir
+              </button>
+            ) : null}
+            {onReadAloud ? (
+              <button
+                type="button"
+                onClick={() => onReadAloud(msg.content)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-white/35 transition-colors hover:bg-white/5 hover:text-white/80"
+                aria-label="Yanıtı sesli oku"
+                title="Sesli oku"
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M4 9v6h4l5 4V5L8 9H4z" /><path d="M17 9a4 4 0 0 1 0 6" /></svg>
+                {isSpeaking ? 'Durdur' : 'Dinle'}
+              </button>
+            ) : null}
             {canRegenerate && onRegenerate ? (
               <button
                 type="button"

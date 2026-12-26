@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { useStore } from '../store/useStore';
 import { fetchFreeModels, modelDisplayName } from '../lib/openrouter';
 import { DEFAULT_SETTINGS } from '../lib/storage';
+import { MCP_SERVERS, checkMcpServers } from '../lib/mcp';
+import { isVoiceSupported } from '../lib/voice';
 
 export function SettingsModal() {
   const open = useStore((s) => s.settingsOpen);
@@ -17,12 +19,16 @@ export function SettingsModal() {
   const chats = useStore((s) => s.chats);
   const deleteAllChats = useStore((s) => s.deleteAllChats);
   const [showKey, setShowKey] = useState(false);
+  const [mcpStatus, setMcpStatus] = useState<Record<string, boolean>>({});
+  const [mcpChecking, setMcpChecking] = useState(false);
+  const voiceSupported = isVoiceSupported();
 
   const selectedModel = useMemo(() => models.find((m) => m.id === settings.model), [models, settings.model]);
 
   useEffect(() => {
     if (!open) return;
     void loadModels();
+    void refreshMcp();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -48,6 +54,15 @@ export function SettingsModal() {
       setModelsError(e instanceof Error ? e.message : 'Model listesi alınamadı');
     } finally {
       setModelsLoading(false);
+    }
+  }
+
+  async function refreshMcp() {
+    setMcpChecking(true);
+    try {
+      setMcpStatus(await checkMcpServers());
+    } finally {
+      setMcpChecking(false);
     }
   }
 
@@ -203,7 +218,72 @@ export function SettingsModal() {
                 />
                 <span className="relative h-6 w-11 shrink-0 rounded-full bg-white/10 transition-colors peer-checked:bg-white after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform after:content-[''] peer-checked:after:translate-x-5 peer-checked:after:bg-black" />
               </label>
+              <label className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-3">
+                <span>
+                  <span className="block text-sm text-white/85">Sesli bas-konuş</span>
+                  <span className="block text-[11px] text-white/35">
+                    {voiceSupported ? 'Mikrofonu basılı tutun, bırakınca mesaj gönderilir.' : 'Bu tarayıcı desteklenmiyor (Chrome / Edge önerilir).'}
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.voiceEnabled && voiceSupported}
+                  disabled={!voiceSupported}
+                  onChange={(e) => setSettings({ voiceEnabled: e.target.checked })}
+                  className="peer sr-only disabled:cursor-not-allowed"
+                />
+                <span className="relative h-6 w-11 shrink-0 rounded-full bg-white/10 transition-colors peer-checked:bg-white after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform after:content-[''] peer-checked:after:translate-x-5 peer-checked:after:bg-black peer-disabled:opacity-40" />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-3">
+                <span>
+                  <span className="block text-sm text-white/85">Yanıtları sesli oku</span>
+                  <span className="block text-[11px] text-white/35">Her yanıt otomatik olarak seslendirilir.</span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.readAloud}
+                  onChange={(e) => setSettings({ readAloud: e.target.checked })}
+                  className="peer sr-only"
+                />
+                <span className="relative h-6 w-11 shrink-0 rounded-full bg-white/10 transition-colors peer-checked:bg-white after:absolute after:left-0.5 after:top-0.5 after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-transform after:content-[''] peer-checked:after:translate-x-5 peer-checked:after:bg-black" />
+              </label>
             </div>
+          </section>
+
+          {/* Bağlı MCP araçları */}
+          <section>
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <h3 className="text-sm text-white/80">Bağlı MCP araçları</h3>
+              <button
+                type="button"
+                onClick={() => void refreshMcp()}
+                disabled={mcpChecking}
+                className="inline-flex items-center gap-1.5 text-xs text-white/45 underline underline-offset-2 hover:text-white disabled:opacity-40"
+              >
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className={mcpChecking ? 'animate-spin' : ''}>
+                  <path d="M20 11a8 8 0 1 0-2.3 6.3" />
+                  <path d="M20 4v7h-7" />
+                </svg>
+                {mcpChecking ? 'Kontrol ediliyor…' : 'Bağlantıyı kontrol et'}
+              </button>
+            </div>
+            <div className="grid gap-1.5 sm:grid-cols-2">
+              {MCP_SERVERS.map((s) => {
+                const up = mcpStatus[s.key];
+                return (
+                  <div key={s.key} className="flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/[0.02] px-3 py-2">
+                    <span className="min-w-0 truncate text-[11px] text-white/70" title={s.label}>{s.label}</span>
+                    <span className="flex shrink-0 items-center gap-1.5 text-[10px] text-white/40">
+                      <span className={`h-1.5 w-1.5 rounded-full ${up === undefined ? 'bg-white/25' : up ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+                      {s.tools} araç
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            <p className="mt-2 text-[11px] leading-5 text-white/35">
+              Akademik arama, kaynak doğrulama, PDF ve PowerPoint çıktıları bu bağlantılar üzerinden çalışır.
+            </p>
           </section>
 
           {/* Veriler */}

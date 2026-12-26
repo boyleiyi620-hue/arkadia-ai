@@ -2,29 +2,39 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Sidebar } from './components/Sidebar';
 import { SettingsModal } from './components/SettingsModal';
 import { MessageBubble } from './components/MessageBubble';
+import { PresentationModal } from './components/PresentationModal';
 import { Logo } from './components/Logo';
 import { useStore } from './store/useStore';
-import { streamChat, fetchFreeModels, isAllowedModel, modelLabelForId } from './lib/openrouter';
+import {
+  streamChat,
+  fetchFreeModels,
+  isAllowedModel,
+  modelLabelForId,
+  buildHistory,
+  type HistoryMessage,
+} from './lib/openrouter';
 import { identityReply } from './lib/identity';
 import { playError, playReceive, playSend } from './lib/sound';
 import { flushChats, uid } from './lib/storage';
 import { ARKADIA_SYSTEM_PROMPT } from './lib/prompt';
-import type { Chat, Message } from './lib/types';
+import { TOOL_BY_NAME, openRouterTools } from './lib/mcp-tools';
+import { createPdfAttachment } from './lib/mcp';
+import { deliverAttachment, executeToolCall } from './lib/tool-runner';
+import { createVoiceSession, isVoiceSupported, speakText, stopSpeaking, type VoiceSession } from './lib/voice';
+import type { Message, ToolRun } from './lib/types';
 
 const SUGGESTIONS = [
-  { text: 'Bana kuantum fiziğini basitçe anlat', hint: 'Öğren' },
+  { text: "0'dan akademik makale yaz: yapay zekâ ve yükseköğretim", hint: 'Makale' },
+  { text: 'Kuantum fiziğini basitçe anlat', hint: 'Öğren' },
   { text: 'Bugün verimli olmam için bir plan yap', hint: 'Planla' },
-  { text: 'Kısa bir bilim kurgu fikri yaz', hint: 'Üret' },
   { text: 'Seni kim yaptı?', hint: 'Tanış' },
 ];
 
-function messagesForModel(chat: Chat): { role: 'user' | 'assistant' | 'system'; content: string }[] {
-  const history = chat.messages
-    .filter((m) => m.content.trim().length > 0 && !m.error && m.role !== 'system')
-    .slice(-24)
-    .map((m) => ({ role: m.role as 'user' | 'assistant', content: m.content }));
-  return [{ role: 'system', content: ARKADIA_SYSTEM_PROMPT }, ...history];
-}
+const QUICK_ACTIONS = [
+  { label: 'Akademik makale', prompt: `Akademik kaynakları tarayıp "yapay zekâ ve yükseköğretim" konusunda 0'dan tam bir makale yaz ve PDF olarak bana gönder.` },
+  { label: 'PDF oluştur', prompt: 'PDF olarak hazırlamak istediğim bir belge var: ' },
+  { label: 'Sunum hazırla', action: 'presentation' as const },
+];
 
 export default function App() {
   const settings = useStore((s) => s.settings);
@@ -46,8 +56,17 @@ export default function App() {
   const applyUpdate = useStore((s) => s.applyUpdate);
 
   const [input, setInput] = useState('');
+  const inputRef = useRef('');
+  inputRef.current = input;
   const [error, setError] = useState<string | null>(null);
   const [online, setOnline] = useState(typeof navigator === 'undefined' ? true : navigator.onLine);
+  const [presentationOpen, setPresentationOpen] = useState(false);
+  const [pdfBusyId, setPdfBusyId] = useState<string | null>(null);
+  const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceSupported] = useState(() => isVoiceSupported());
+  const voiceSessionRef = useRef<VoiceSession | null>(null);
+  const voiceBaseRef = useRef('');
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -57,7 +76,6 @@ export default function App() {
   const currentChat = useMemo(() => chats.find((c) => c.id === currentChatId) ?? null, [chats, currentChatId]);
   const modelLabel = modelLabelForId(settings.model, models);
 
-  // İlk açılışta boş sohbet oluştur / mevcut sohbeti seç
   useEffect(() => {
     if (!currentChatId) {
       if (chats.length > 0) selectChat(chats[0].id);
@@ -65,7 +83,6 @@ export default function App() {
     }
   }, [currentChatId, chats, selectChat, newChat]);
 
-  // Model listesini arka planda tazele
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -87,7 +104,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Çevrimiçi / çevrimdışı durumu
   useEffect(() => {
     const on = () => setOnline(true);
     const off = () => setOnline(false);
@@ -99,7 +115,6 @@ export default function App() {
     };
   }, []);
 
-  // Sohbet değişince en alta in
   useEffect(() => {
     stickToBottomRef.current = true;
     setShowJump(false);
@@ -109,14 +124,12 @@ export default function App() {
     return () => window.cancelAnimationFrame(id);
   }, [currentChatId]);
 
-  // Akış sırasında yalnızca kullanıcı en alttaysa otomatik kaydır
   useEffect(() => {
     if (stickToBottomRef.current) {
       bottomRef.current?.scrollIntoView({ block: 'end', behavior: isStreaming ? 'auto' : 'smooth' });
     }
   }, [currentChat?.messages, isStreaming]);
 
-  // Kısayollar
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -129,7 +142,6 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [newChat]);
 
-  // Sekme başlığı
   useEffect(() => {
     const title = currentChat && currentChat.messages.length > 0 ? currentChat.title : 'Arkadia';
     document.title = `${title} · Arkadia`;
@@ -138,7 +150,11 @@ export default function App() {
   useEffect(() => {
     const onBeforeUnload = () => flushChats();
     window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      voiceSessionRef.current?.abort();
+      stopSpeaking();
+    };
   }, []);
 
   function handleScroll(e: React.UIEvent<HTMLElement>) {
@@ -152,6 +168,17 @@ export default function App() {
     stickToBottomRef.current = true;
     setShowJump(false);
     bottomRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  }
+
+  function patchToolRun(
+    chatId: string,
+    assistantId: string,
+    runId: string,
+    patch: Partial<ToolRun>,
+  ): void {
+    const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
+    const runs = (cur?.toolRuns ?? []).map((r) => (r.id === runId ? { ...r, ...patch } : r));
+    updateMessage(chatId, assistantId, { toolRuns: runs });
   }
 
   const startAssistant = useCallback(
@@ -201,6 +228,8 @@ export default function App() {
         reasoning: '',
         createdAt: Date.now(),
         model: currentSettings.model,
+        toolRuns: [],
+        attachments: [],
       };
       addMessage(chatId, assistantMsg);
       setStreaming(true, assistantId);
@@ -211,10 +240,12 @@ export default function App() {
       abortRef.current = controller;
 
       try {
+        const history: HistoryMessage[] = buildHistory(chat.messages, ARKADIA_SYSTEM_PROMPT);
         await streamChat({
           apiKey: currentSettings.apiKey.trim(),
           model: currentSettings.model,
-          messages: messagesForModel(chat),
+          messages: history,
+          tools: openRouterTools(),
           signal: controller.signal,
           callbacks: {
             onReasoning: (delta) => {
@@ -225,25 +256,68 @@ export default function App() {
               const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
               updateMessage(chatId, assistantId, { content: (cur?.content || '') + delta });
             },
-            onDone: ({ content, reasoning }) => {
-              updateMessage(chatId, assistantId, { content, reasoning, stopped: false });
+            onToolCalls: (calls) => {
+              const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
+              const defs = calls.map((c) => ({
+                id: c.id,
+                name: TOOL_BY_NAME.get(c.name)?.label ?? c.name,
+                toolName: c.name,
+                server: TOOL_BY_NAME.get(c.name)?.server ?? 'mcp',
+                status: 'running' as const,
+                args: (() => { try { return JSON.parse(c.arguments || '{}') as Record<string, unknown>; } catch { return {}; } })(),
+              }));
+              updateMessage(chatId, assistantId, { toolRuns: [...(cur?.toolRuns ?? []), ...defs] });
+            },
+            onToolResult: async (call) => {
+              const outcome = await executeToolCall(call, controller.signal);
+              const detail = outcome.attachment
+                ? outcome.attachment.filename
+                : outcome.content.slice(0, 110).replace(/\s+/g, ' ').trim();
+              patchToolRun(chatId, assistantId, call.id, {
+                status: outcome.error ? 'error' : 'done',
+                detail,
+                resultText: outcome.content.slice(0, 3000),
+                attachment: outcome.attachment,
+              });
+              if (outcome.attachment) {
+                const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
+                const list = cur?.attachments ?? [];
+                if (!list.some((a) => a.id === outcome.attachment?.id)) {
+                  updateMessage(chatId, assistantId, { attachments: [...list, outcome.attachment] });
+                }
+              }
+              return outcome;
+            },
+            onDone: ({ content, reasoning, attachments }) => {
+              const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
+              const merged = [...(cur?.attachments ?? [])];
+              for (const a of attachments) if (!merged.some((x) => x.id === a.id)) merged.push(a);
+              updateMessage(chatId, assistantId, { content, reasoning, stopped: false, attachments: merged });
               if (currentSettings.soundEnabled) playReceive();
+              if (currentSettings.readAloud && content) {
+                speakText(content, () => setSpeakingId(null));
+                setSpeakingId(assistantId);
+              }
             },
           },
         });
 
         const final = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
-        if (!final?.content && !final?.reasoning) {
+        if (!final?.content && !final?.reasoning && !(final?.toolRuns?.length ?? 0)) {
           updateMessage(chatId, assistantId, { content: 'Yanıt alınamadı. Farklı bir model deneyebilirsiniz.', error: true });
           setError('Yanıt alınamadı. Farklı bir model deneyebilirsiniz.');
         }
       } catch (e) {
         if ((e as Error).name === 'AbortError') {
           const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
+          const runs = (cur?.toolRuns ?? []).map((r) =>
+            r.status === 'running' ? { ...r, status: 'error' as const, detail: 'Durduruldu' } : r,
+          );
           updateMessage(chatId, assistantId, {
             content: cur?.content?.trim() ? cur.content : 'Yanıt durduruldu.',
             stopped: true,
             error: false,
+            toolRuns: runs,
           });
         } else {
           const msg = e instanceof Error ? e.message : 'Bilinmeyen bir hata oluştu.';
@@ -260,8 +334,8 @@ export default function App() {
     [addMessage, setError, setSettingsOpen, setStreaming, updateMessage],
   );
 
-  async function handleSend() {
-    const text = input.trim();
+  async function handleSend(overrideText?: string) {
+    const text = (overrideText ?? input).trim();
     if (!text || isStreaming) return;
     setError(null);
 
@@ -278,7 +352,6 @@ export default function App() {
     }
     if (settings.soundEnabled) playSend();
 
-    // Kimlik sorusu: modelden bağımsız, garantili yerel yanıt
     const identity = identityReply(text);
     if (identity) {
       const aiMsg: Message = {
@@ -308,6 +381,85 @@ export default function App() {
     abortRef.current?.abort();
   }
 
+  async function handleMakePdf(msg: Message) {
+    if (!msg.content.trim() || pdfBusyId) return;
+    setPdfBusyId(msg.id);
+    setError(null);
+    try {
+      const attachment = await createPdfAttachment(msg.content);
+      deliverAttachment(attachment);
+      if (currentChatId) {
+        const list = msg.attachments ?? [];
+        updateMessage(currentChatId, msg.id, { attachments: [...list, attachment] });
+        flushChats();
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : 'PDF oluşturulamadı.';
+      setError(message);
+    } finally {
+      setPdfBusyId(null);
+    }
+  }
+
+  function handleReadAloud(text: string, msgId: string) {
+    if (speakingId === msgId) {
+      stopSpeaking();
+      setSpeakingId(null);
+      return;
+    }
+    if (speakText(text, () => setSpeakingId(null))) setSpeakingId(msgId);
+    else setError('Bu tarayıcıda sesli okuma desteklenmiyor.');
+  }
+
+  // --- Basılı tut & konuş (Web Speech API) ---
+  function startVoice() {
+    if (isStreaming || voiceListening) return;
+    if (!voiceSupported) {
+      setError('Bu tarayıcıda sesli giriş desteklenmiyor. Chrome, Edge veya Safari kullanın.');
+      return;
+    }
+    voiceBaseRef.current = input;
+    const session = createVoiceSession({
+      lang: 'tr-TR',
+      onStart: () => setVoiceListening(true),
+      onInterim: (transcript) => {
+        const base = voiceBaseRef.current;
+        const next = (base ? base + ' ' : '') + transcript;
+        setInput(next);
+        if (textareaRef.current) textareaRef.current.style.height = 'auto';
+      },
+      onError: (msg) => {
+        setError(msg);
+        if (settings.soundEnabled) playError();
+      },
+      onEnd: () => {
+        setVoiceListening(false);
+        voiceSessionRef.current = null;
+      },
+    });
+    if (!session) {
+      setError('Sesli giriş başlatılamadı.');
+      return;
+    }
+    voiceSessionRef.current = session;
+    session.start();
+  }
+
+  function endVoice(send: boolean) {
+    const session = voiceSessionRef.current;
+    if (!session) return;
+    session.stop();
+    voiceSessionRef.current = null;
+    setVoiceListening(false);
+    if (send) {
+      // Konuşma tanımanın son parçası biraz gecikmeli gelebilir; kısa bir bekleme ile gönder.
+      window.setTimeout(() => {
+        const text = inputRef.current.trim();
+        if (text) void handleSend(text);
+      }, 250);
+    }
+  }
+
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -327,7 +479,6 @@ export default function App() {
       <div className="relative flex min-w-0 flex-1 flex-col">
         <div className="bg-grid pointer-events-none absolute inset-0 opacity-40" />
 
-        {/* Header */}
         <header className="relative z-10 flex items-center justify-between gap-2 border-b border-white/10 bg-[#0a0a0a]/85 px-3 py-2.5 backdrop-blur sm:gap-3 sm:px-4 sm:py-3">
           <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <button
@@ -358,6 +509,15 @@ export default function App() {
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <button
+              onClick={() => setPresentationOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-2 text-xs text-white/70 hover:bg-white/5 hover:text-white sm:px-3"
+              aria-label="Sunum hazırla"
+              title="Hazır şablonlu sunum oluştur"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6"><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M12 17v4M8 21h8" /></svg>
+              <span className="hidden sm:inline">Sunum</span>
+            </button>
+            <button
               onClick={() => newChat()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-2 text-xs text-white/70 hover:bg-white/5 hover:text-white sm:px-3"
               aria-label="Yeni sohbet"
@@ -377,7 +537,6 @@ export default function App() {
           </div>
         </header>
 
-        {/* Güncelleme bildirimi */}
         {updateAvailable ? (
           <div className="relative z-10 flex items-center justify-between gap-3 border-b border-white/10 bg-white/[0.06] px-4 py-2 text-xs text-white/80">
             <span>Arkadia'nın yeni bir sürümü hazır.</span>
@@ -390,8 +549,7 @@ export default function App() {
           </div>
         ) : null}
 
-        {/* Messages */}
-        <main ref={undefined} onScroll={handleScroll} className="relative z-10 flex-1 overflow-y-auto overscroll-contain">
+        <main onScroll={handleScroll} className="relative z-10 flex-1 overflow-y-auto overscroll-contain">
           {!currentChat || messages.length === 0 ? (
             <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col items-center justify-center px-5 py-10 text-center sm:px-6 sm:py-14">
               <div className="relative mb-6">
@@ -402,9 +560,26 @@ export default function App() {
               <p className="text-[10px] uppercase tracking-[0.35em] text-white/35 sm:text-[11px]">Yapay Zekâ Arayüzü</p>
               <h2 className="mt-3 text-3xl font-semibold tracking-tight text-white sm:text-4xl">Merhaba, ben Arkadia.</h2>
               <p className="mt-3 max-w-lg text-sm leading-7 text-white/55">
-                Düşünürüm, yanıtlarım ve sürecimi sana gösteririm. Başlamak için bir şey yaz ya da aşağıdan seç.
+                Akademik makale yazabilir, kaynakları tarayabilir, PDF ve hazır şablonlu sunum çıkarabilirim. Başlamak için bir şey yaz ya da aşağıdan seç.
               </p>
-              <div className="mt-7 grid w-full max-w-2xl gap-2 sm:mt-8 sm:grid-cols-2">
+              <div className="mt-5 flex flex-wrap justify-center gap-2">
+                {QUICK_ACTIONS.map((q) => (
+                  <button
+                    key={q.label}
+                    onClick={() => {
+                      if ('action' in q && q.action === 'presentation') setPresentationOpen(true);
+                      else {
+                        setInput(q.prompt);
+                        textareaRef.current?.focus();
+                      }
+                    }}
+                    className="rounded-full border border-white/15 bg-white/[0.04] px-3.5 py-1.5 text-xs text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+                  >
+                    {q.label}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-5 grid w-full max-w-2xl gap-2 sm:mt-6 sm:grid-cols-2">
                 {SUGGESTIONS.map((s) => (
                   <button
                     key={s.text}
@@ -441,6 +616,10 @@ export default function App() {
                   showThinking={settings.showThinking}
                   canRegenerate={canRegenerateLast && m.id === lastAssistantId}
                   onRegenerate={() => void handleRegenerate(m.id)}
+                  onMakePdf={m.role === 'assistant' && m.content && !m.error ? handleMakePdf : undefined}
+                  pdfBusy={pdfBusyId === m.id}
+                  onReadAloud={m.role === 'assistant' && m.content && !m.error ? (text) => handleReadAloud(text, m.id) : undefined}
+                  isSpeaking={speakingId === m.id}
                 />
               ))}
               <div ref={bottomRef} />
@@ -459,7 +638,6 @@ export default function App() {
           </button>
         ) : null}
 
-        {/* Error */}
         {error ? (
           <div className="relative z-10 mx-auto w-full max-w-4xl px-3 pb-2 sm:px-4">
             <div className="flex items-start justify-between gap-3 rounded-xl border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-100/90" role="alert">
@@ -471,10 +649,37 @@ export default function App() {
           </div>
         ) : null}
 
-        {/* Composer */}
         <div className="relative z-10 border-t border-white/10 bg-[#0a0a0a]/90 px-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-3 backdrop-blur sm:px-4 sm:pb-4 sm:pt-4">
           <div className="mx-auto max-w-4xl">
             <div className="glow-ring flex items-end gap-2 rounded-2xl border border-white/10 bg-[#141414] p-2 focus-within:border-white/25">
+              {settings.voiceEnabled && voiceSupported ? (
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    startVoice();
+                  }}
+                  onPointerUp={(e) => {
+                    e.preventDefault();
+                    endVoice(true);
+                  }}
+                  onPointerCancel={() => endVoice(false)}
+                  onPointerLeave={() => { if (voiceListening) endVoice(true); }}
+                  onKeyDown={(e) => { if ((e.key === ' ' || e.key === 'Enter') && !voiceListening) { e.preventDefault(); startVoice(); } }}
+                  onKeyUp={(e) => { if (e.key === ' ' || e.key === 'Enter') endVoice(true); }}
+                  disabled={isStreaming}
+                  className={`mb-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors disabled:opacity-35 ${
+                    voiceListening ? 'animate-pulse bg-white text-black' : 'bg-white/10 text-white/80 hover:bg-white/20'
+                  }`}
+                  aria-label={voiceListening ? 'Konuşmayı bitir ve gönder' : 'Basılı tut ve konuş'}
+                  title="Basılı tut ve konuş, bırakınca gönder"
+                >
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+                    <rect x="9" y="3" width="6" height="11" rx="3" />
+                    <path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6" />
+                  </svg>
+                </button>
+              ) : null}
               <textarea
                 ref={textareaRef}
                 value={input}
@@ -484,7 +689,7 @@ export default function App() {
                   e.target.style.height = Math.min(e.target.scrollHeight, 180) + 'px';
                 }}
                 onKeyDown={handleKeyDown}
-                placeholder="Arkadia'ya bir şey yaz…"
+                placeholder={voiceListening ? 'Dinleniyor… konuşun' : "Arkadia'ya bir şey yaz…"}
                 rows={1}
                 aria-label="Mesaj"
                 className="max-h-[180px] min-h-[44px] flex-1 resize-none bg-transparent px-2 py-2.5 text-sm text-white placeholder:text-white/30 outline-none"
@@ -511,14 +716,19 @@ export default function App() {
               )}
             </div>
             <div className="mt-2 flex items-center justify-between gap-3 px-1 text-[10px] text-white/30">
-              <span className="hidden sm:inline">Enter gönderir · Shift+Enter yeni satır</span>
-              <span className="text-right sm:hidden">Arkadia yanlış yapabilir.</span>
+              <span className="hidden sm:inline">Enter gönderir · Shift+Enter yeni satır · Mikrofonu basılı tut konuş</span>
+              <span className="text-right sm:hidden">{voiceSupported ? 'Mikrofon: basılı tut' : 'Arkadia yanlış yapabilir.'}</span>
               <span className="hidden text-right sm:inline">Arkadia yanlış yapabilir. Önemli bilgileri kontrol et.</span>
             </div>
           </div>
         </div>
       </div>
 
+      <PresentationModal
+        open={presentationOpen}
+        onClose={() => setPresentationOpen(false)}
+        onUsePrompt={(prompt) => void handleSend(prompt)}
+      />
       <SettingsModal />
     </div>
   );

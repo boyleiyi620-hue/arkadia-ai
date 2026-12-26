@@ -9,6 +9,8 @@ export const DEFAULT_SETTINGS: Settings = {
   model: '',
   soundEnabled: true,
   showThinking: true,
+  voiceEnabled: true,
+  readAloud: false,
 };
 
 function safeString(value: unknown, fallback = ''): string {
@@ -26,6 +28,8 @@ export function loadSettings(): Settings {
       model: safeString(parsed.model),
       soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : DEFAULT_SETTINGS.soundEnabled,
       showThinking: typeof parsed.showThinking === 'boolean' ? parsed.showThinking : DEFAULT_SETTINGS.showThinking,
+      voiceEnabled: typeof parsed.voiceEnabled === 'boolean' ? parsed.voiceEnabled : DEFAULT_SETTINGS.voiceEnabled,
+      readAloud: typeof parsed.readAloud === 'boolean' ? parsed.readAloud : DEFAULT_SETTINGS.readAloud,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };
@@ -40,6 +44,8 @@ export function saveSettings(s: Settings) {
       model: s.model,
       soundEnabled: s.soundEnabled,
       showThinking: s.showThinking,
+      voiceEnabled: s.voiceEnabled,
+      readAloud: s.readAloud,
     }),
   );
 }

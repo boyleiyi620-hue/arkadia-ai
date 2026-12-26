@@ -1,4 +1,4 @@
-import type { Message, ORModel } from './types';
+import type { Attachment, Message, ORModel } from './types';
 import { loadModelCache, saveModelCache } from './storage';
 
 const BASE = 'https://openrouter.ai/api/v1';
@@ -21,8 +21,7 @@ function priceIsZero(value: string | undefined): boolean {
 /**
  * Ücretsiz model tespiti (kullanıcıya gösterilmez, yalnızca iç güvenlik kuralı).
  * - Bilinen tüm fiyat alanları sıfırsa VE model kimliği ":free" ise ücretsizdir.
- * - Ya da fiyat listesi mevcutsa ve prompt/completion dahil tüm kalemler 0 ise ücretsizdir.
- * Fiyatı bilinmeyen veya herhangi bir kalemi sıfırdan büyük olan model asla kabul edilmez.
+ * - Fiyatı bilinmeyen veya herhangi bir kalemi sıfırdan büyük olan model asla kabul edilmez.
  */
 export function isFreeModel(m: ORModel): boolean {
   const p = m.pricing;
@@ -81,7 +80,6 @@ export function registerCachedModels(models: ORModel[]) {
   registerAllowedModels(models);
 }
 
-/** Cache'teki modelleri de kayıtlı ücretsiz modeller olarak yükle. */
 registerCachedModels(loadModelCache());
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -115,10 +113,32 @@ function friendlyError(status: number, detail: string): string {
   }
 }
 
+export interface OutToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export interface HistoryMessage {
+  role: 'system' | 'user' | 'assistant' | 'tool';
+  content: string | null;
+  tool_calls?: OutToolCall[];
+  tool_call_id?: string;
+  name?: string;
+}
+
+export interface ToolRunOutcome {
+  content: string;
+  attachment?: Attachment;
+  error?: boolean;
+}
+
 export interface StreamCallbacks {
   onToken: (delta: string) => void;
   onReasoning: (delta: string) => void;
-  onDone: (full: { content: string; reasoning: string }) => void;
+  onDone: (full: { content: string; reasoning: string; attachments: Attachment[] }) => void;
+  onToolCalls?: (calls: OutToolCall[]) => void;
+  onToolResult?: (call: OutToolCall) => Promise<ToolRunOutcome>;
 }
 
 interface Delta {
@@ -126,69 +146,71 @@ interface Delta {
   reasoning?: string | null;
   reasoning_content?: string | null;
   reasoning_details?: Array<{ text?: string; summary?: string }> | null;
+  tool_calls?: Array<{
+    index?: number;
+    id?: string;
+    type?: string;
+    function?: { name?: string; arguments?: string };
+  }> | null;
+}
+
+interface CompletionChunk {
+  choices?: Array<{
+    delta?: Delta;
+    finish_reason?: string | null;
+  }>;
+  error?: { message?: string; code?: number };
 }
 
 function reasoningFromDelta(delta: Delta): string {
   if (typeof delta.reasoning === 'string' && delta.reasoning) return delta.reasoning;
   if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) return delta.reasoning_content;
   if (Array.isArray(delta.reasoning_details)) {
-    return delta.reasoning_details
-      .map((d) => d.text ?? d.summary ?? '')
-      .join('');
+    return delta.reasoning_details.map((d) => d.text ?? d.summary ?? '').join('');
   }
   return '';
 }
 
-export async function streamChat(opts: {
+async function requestCompletion(opts: {
   apiKey: string;
   model: string;
-  messages: Pick<Message, 'role' | 'content'>[];
+  messages: HistoryMessage[];
+  tools?: unknown[];
   signal?: AbortSignal;
-  callbacks: StreamCallbacks;
-}): Promise<void> {
-  const { apiKey, model, messages, signal, callbacks } = opts;
-
-  if (!model) throw new Error('Model seçilmedi. Ayarlar\'dan bir model seçin.');
-  // İstemci tarafı son güvenlik katmanı: yalnızca doğrulanmış modeller istek atabilir.
-  if (!allowedModelIds.has(model)) {
-    throw new Error('Seçilen model kullanılamıyor. Ayarlar\'dan farklı bir model seçin.');
-  }
-  if (!apiKey.trim()) throw new Error('API anahtarı gerekli.');
-
-  const body = {
-    model,
-    messages: messages.map((m) => ({ role: m.role, content: m.content })),
+}): Promise<Response> {
+  const body: Record<string, unknown> = {
+    model: opts.model,
+    messages: opts.messages,
     stream: true,
     include_reasoning: true,
     temperature: 0.7,
   };
+  if (opts.tools && opts.tools.length > 0) body.tools = opts.tools;
 
   const requestInit: RequestInit = {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
-      Authorization: `Bearer ${apiKey}`,
+      Authorization: `Bearer ${opts.apiKey}`,
       'HTTP-Referer': window.location.origin,
       'X-Title': 'Arkadia',
     },
     body: JSON.stringify(body),
-    signal,
+    signal: opts.signal,
   };
 
-  // 429 için kısa bir bekleme ile tek deneme daha.
   let res: Response | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     res = await fetch(`${BASE}/chat/completions`, requestInit);
     if (res.status === 429 && attempt === 0) {
       const retryAfter = Number(res.headers.get('retry-after'));
       const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 6) * 1000 : 1800;
-      await delay(waitMs, signal);
+      await delay(waitMs, opts.signal);
       continue;
     }
     break;
   }
-
   if (!res) throw new Error('Yanıt alınamadı.');
   if (!res.ok) {
     let detail = '';
@@ -200,13 +222,23 @@ export async function streamChat(opts: {
     }
     throw new Error(friendlyError(res.status, detail));
   }
+  return res;
+}
 
+/**
+ * Tek bir SSE yanıtını okur; metin, düşünce ve parçalanmış tool_calls verisini toplar.
+ */
+async function readCompletion(
+  res: Response,
+  callbacks: StreamCallbacks,
+): Promise<{ content: string; reasoning: string; toolCalls: OutToolCall[] }> {
   const reader = res.body?.getReader();
   if (!reader) throw new Error('Yanıt akışı okunamadı.');
   const decoder = new TextDecoder();
   let buffer = '';
   let content = '';
   let reasoning = '';
+  const calls = new Map<number, OutToolCall>();
 
   while (true) {
     const { done, value } = await reader.read();
@@ -216,16 +248,13 @@ export async function streamChat(opts: {
     buffer = lines.pop() ?? '';
     for (const line of lines) {
       const t = line.trim();
-      if (!t || t.startsWith(':')) continue;
-      if (!t.startsWith('data:')) continue;
+      if (!t || t.startsWith(':') || !t.startsWith('data:')) continue;
       const payload = t.slice(5).trim();
       if (!payload || payload === '[DONE]') continue;
-
-      let json: { choices?: Array<{ delta?: Delta }>; error?: { message?: string; code?: number } };
+      let json: CompletionChunk;
       try {
-        json = JSON.parse(payload) as typeof json;
+        json = JSON.parse(payload) as CompletionChunk;
       } catch {
-        // Parçalanmış JSON satırı olabilir; sonraki satırda tekrar denenir.
         continue;
       }
       if (json.error?.message) {
@@ -244,8 +273,121 @@ export async function streamChat(opts: {
         content += c;
         callbacks.onToken(c);
       }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = tc.index ?? 0;
+          const cur = calls.get(idx) ?? { id: '', name: '', arguments: '' };
+          if (tc.id) cur.id = tc.id;
+          if (tc.function?.name) cur.name += tc.function.name;
+          if (tc.function?.arguments) cur.arguments += tc.function.arguments;
+          calls.set(idx, cur);
+        }
+      }
     }
   }
 
-  callbacks.onDone({ content, reasoning });
+  const toolCalls = [...calls.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, v]) => ({ ...v, id: v.id || `call_${Math.random().toString(36).slice(2)}` }))
+    .filter((v) => v.name);
+
+  return { content, reasoning, toolCalls };
+}
+
+const MAX_TOOL_ROUNDS = 4;
+
+export async function streamChat(opts: {
+  apiKey: string;
+  model: string;
+  messages: HistoryMessage[];
+  tools?: unknown[];
+  signal?: AbortSignal;
+  callbacks: StreamCallbacks;
+  /** Yanıt durdurulduğunda kısmen üretilen araç sonuçlarını da iletir. */
+}): Promise<void> {
+  const { apiKey, model, signal, callbacks } = opts;
+  if (!model) throw new Error('Model seçilmedi. Ayarlar\'dan bir model seçin.');
+  if (!allowedModelIds.has(model)) {
+    throw new Error('Seçilen model kullanılamıyor. Ayarlar\'dan farklı bir model seçin.');
+  }
+  if (!apiKey.trim()) throw new Error('API anahtarı gerekli.');
+
+  const messages: HistoryMessage[] = opts.messages.map((m) => ({ ...m }));
+  const tools = opts.tools ?? [];
+  const attachments: Attachment[] = [];
+  let reasoning = '';
+
+  for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+    const roundTools = round < MAX_TOOL_ROUNDS ? tools : [];
+    const res = await requestCompletion({
+      apiKey,
+      model,
+      messages,
+      tools: roundTools,
+      signal,
+    });
+    const out = await readCompletion(res, callbacks);
+    reasoning += out.reasoning;
+
+    if (out.toolCalls.length === 0 || !callbacks.onToolResult) {
+      callbacks.onDone({ content: out.content, reasoning, attachments });
+      return;
+    }
+
+    callbacks.onToolCalls?.(out.toolCalls);
+    messages.push({
+      role: 'assistant',
+      content: out.content || null,
+      tool_calls: out.toolCalls,
+    });
+
+    for (const call of out.toolCalls) {
+      const outcome = await callbacks.onToolResult(call);
+      if (outcome.attachment) attachments.push(outcome.attachment);
+      messages.push({
+        role: 'tool',
+        tool_call_id: call.id,
+        name: call.name,
+        content: outcome.content.slice(0, 26_000),
+      });
+    }
+  }
+
+  // Güvenlik: araç döngüsü sonunda metin yanıt üretilemezse kullanıcıyı bilgilendir.
+  callbacks.onDone({
+    content: 'Araçlar çalıştırıldı ancak son yanıt oluşturulamadı. Lütfen tekrar deneyin.',
+    reasoning,
+    attachments,
+  });
+}
+
+/** Eski sohbet mesajlarını (toolRuns dahil) OpenRouter geçmişine çevirir. */
+export function buildHistory(messages: Message[], systemPrompt: string): HistoryMessage[] {
+  const out: HistoryMessage[] = [{ role: 'system', content: systemPrompt }];
+  for (const m of messages.slice(-24)) {
+    if (m.error || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    if (m.role === 'user') {
+      if (m.content.trim()) out.push({ role: 'user', content: m.content });
+      continue;
+    }
+    const runs = m.toolRuns ?? [];
+    if (runs.length > 0) {
+      for (const r of runs) {
+        const id = r.id.startsWith('call_') ? r.id : `call_${r.id}`;
+        out.push({
+          role: 'assistant',
+          content: null,
+          tool_calls: [{ id, name: r.name, arguments: JSON.stringify(r.args ?? {}) }],
+        });
+        out.push({
+          role: 'tool',
+          tool_call_id: id,
+          name: r.name,
+          content: (r.resultText ?? '').slice(0, 8_000),
+        });
+      }
+    }
+    if (m.content.trim()) out.push({ role: 'assistant', content: m.content });
+  }
+  return out;
 }
