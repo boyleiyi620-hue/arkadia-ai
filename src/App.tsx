@@ -294,6 +294,27 @@ export default function App() {
               }
               return outcome;
             },
+            onFallback: (message) => {
+              setError(message);
+            },
+            onReset: () => {
+              updateMessage(chatId, assistantId, {
+                content: '',
+                reasoning: '',
+                toolRuns: [],
+                attachments: [],
+                error: false,
+                model: currentSettings.model,
+              });
+              setError(null);
+            },
+            onModelFallback: (from, to, reason) => {
+              setError(
+                `${from} modeli bu isteği reddettiği için ${to} modeline geçildi` +
+                  (reason ? ` (${reason})` : '') +
+                  '. Araştırma ve PDF için bu modeli Ayarlar > Model bölümünden seçebilirsiniz.',
+              );
+            },
             onDone: ({ content, reasoning, attachments }) => {
               const cur = useStore.getState().chats.find((c) => c.id === chatId)?.messages.find((m) => m.id === assistantId);
               const merged = [...(cur?.attachments ?? [])];

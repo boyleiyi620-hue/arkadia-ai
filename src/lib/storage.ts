@@ -3,6 +3,7 @@ import type { Chat, ORModel, Settings } from './types';
 const SETTINGS_KEY = 'arkadia:settings';
 const CHATS_KEY = 'arkadia:chats';
 const MODELS_CACHE_KEY = 'arkadia:models-cache';
+const MODEL_FLAGS_KEY = 'arkadia:model-flags';
 
 export const DEFAULT_SETTINGS: Settings = {
   apiKey: '',
@@ -117,6 +118,36 @@ export function saveModelCache(models: ORModel[]) {
       pricing: m.pricing,
     }));
     localStorage.setItem(MODELS_CACHE_KEY, JSON.stringify(slim));
+  } catch {
+    // yoksay
+  }
+}
+
+/** Bir modelin bu oturumda araç çağrısı reddedip reddetmediğini kısa süreli hatırlar. */
+const MODEL_FLAG_TTL = 6 * 60 * 60 * 1000;
+
+export function isModelToolsBroken(modelId: string): boolean {
+  try {
+    const raw = localStorage.getItem(MODEL_FLAGS_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Record<string, number>;
+    const at = parsed[modelId];
+    return typeof at === 'number' && Date.now() - at < MODEL_FLAG_TTL;
+  } catch {
+    return false;
+  }
+}
+
+export function markModelToolsBroken(modelId: string): void {
+  try {
+    const raw = localStorage.getItem(MODEL_FLAGS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    parsed[modelId] = Date.now();
+    // Eski kayıtları temizle.
+    for (const [k, at] of Object.entries(parsed)) {
+      if (typeof at !== 'number' || Date.now() - at >= MODEL_FLAG_TTL) delete parsed[k];
+    }
+    localStorage.setItem(MODEL_FLAGS_KEY, JSON.stringify(parsed));
   } catch {
     // yoksay
   }

@@ -1,5 +1,18 @@
 import type { Attachment, Message, ORModel } from './types';
-import { loadModelCache, saveModelCache } from './storage';
+import { isModelToolsBroken, loadModelCache, markModelToolsBroken, saveModelCache } from './storage';
+
+/** Sağlayıcı araç şemasını reddettiğinde denenecek çekirdek araç alt kümesi. */
+const CORE_TOOL_NAMES = new Set([
+  'search_academic_papers',
+  'search_arxiv',
+  'search_pubmed',
+  'get_academic_paper',
+  'read_paper_fulltext',
+  'wikipedia_lookup',
+  'read_web_page',
+  'create_pdf_document',
+  'create_presentation_pptx',
+]);
 
 const BASE = 'https://openrouter.ai/api/v1';
 
@@ -114,16 +127,30 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function cleanDetail(detail: string): string {
+/** HTTP durumunu taşıyan hata; üst katman model değiştirme kararı verebilir. */
+export class OpenRouterError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'OpenRouterError';
+    this.status = status;
+  }
+}
+
+function apiError(status: number, detail: string): OpenRouterError {
+  return new OpenRouterError(status, friendlyError(status, detail));
+}
+
+function cleanDetail(detail: string, max = 240): string {
   return detail
     .replace(/<[^>]*>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 240);
+    .slice(0, max);
 }
 
 function friendlyError(status: number, detail: string): string {
-  const d = cleanDetail(detail);
+  const d = cleanDetail(detail, 360);
   const extra = d ? ` (${d})` : '';
   switch (status) {
     case 401:
@@ -167,6 +194,12 @@ export interface StreamCallbacks {
   onDone: (full: { content: string; reasoning: string; attachments: Attachment[] }) => void;
   onToolCalls?: (calls: OutToolCall[]) => void;
   onToolResult?: (call: OutToolCall) => Promise<ToolRunOutcome>;
+  /** Başka bir modelle yeniden denemeden önce kısmi yanıtı temizler. */
+  onReset?: () => void;
+  /** Araç desteklemeyen model nedeniyle farklı bir modele geçildiğinde çağrılır. */
+  onModelFallback?: (from: string, to: string, reason: string) => void;
+  /** Hiçbir aday araçları kabul etmediğinde, araçsız yanıt üretildiğinde çağrılır. */
+  onFallback?: (message: string) => void;
 }
 
 interface Delta {
@@ -187,7 +220,7 @@ interface CompletionChunk {
     delta?: Delta;
     finish_reason?: string | null;
   }>;
-  error?: { message?: string; code?: number };
+  error?: { message?: string; code?: number; metadata?: { raw?: string } };
 }
 
 function reasoningFromDelta(delta: Delta): string {
@@ -203,16 +236,26 @@ async function responseDetail(res: Response): Promise<string> {
   const raw = await res.text().catch(() => '');
   try {
     const j = JSON.parse(raw) as {
-      error?: { message?: string; metadata?: { raw?: string } };
+      error?: { message?: string; metadata?: { raw?: string; provider_name?: string } };
     };
-    return j?.error?.message || j?.error?.metadata?.raw || raw.slice(0, 240);
+    const msg = cleanDetail(j?.error?.message ?? '', 120);
+    const upstream = cleanDetail(j?.error?.metadata?.raw ?? '', 200);
+    const parts = [msg, upstream && upstream !== msg ? upstream : ''].filter(Boolean);
+    return parts.join(' · ') || raw.slice(0, 240);
   } catch {
     return raw.slice(0, 240);
   }
 }
 
-function isUnsupportedParamError(detail: string): boolean {
-  return /unsupported|not supported|does not support|unknown parameter|invalid.*(temperature|tools|include_reasoning|reasoning)/i.test(detail);
+interface LadderStep {
+  tools: 'all' | 'core' | 'none';
+  optional: boolean;
+}
+
+interface CompletionResult {
+  res: Response;
+  degradedTools: boolean;
+  degradedParams: boolean;
 }
 
 async function requestCompletion(opts: {
@@ -221,17 +264,40 @@ async function requestCompletion(opts: {
   messages: HistoryMessage[];
   tools?: unknown[];
   signal?: AbortSignal;
-}): Promise<Response> {
+}): Promise<CompletionResult> {
   const tools = opts.tools ?? [];
-  const makeBody = (includeTools: boolean, includeOptional: boolean): Record<string, unknown> => {
+  const wantsTools = tools.length > 0 && modelSupports(opts.model, 'tools') && !isModelToolsBroken(opts.model);
+  // "Provider returned error" çoğu ücretsiz sağlayıcıda araç şeması veya
+  // isteğe bağlı parametreler yüzünden oluşur; kademeli olarak sadeleştirerek dene.
+  const steps: LadderStep[] = wantsTools
+    ? [
+        { tools: 'all', optional: true },
+        { tools: 'core', optional: true },
+        { tools: 'core', optional: false },
+        { tools: 'none', optional: false },
+      ]
+    : [
+        { tools: 'none', optional: true },
+        { tools: 'none', optional: false },
+      ];
+
+  const makeBody = (step: LadderStep): Record<string, unknown> => {
     const body: Record<string, unknown> = {
       model: opts.model,
       messages: opts.messages,
       stream: true,
     };
-    if (includeOptional && modelSupports(opts.model, 'include_reasoning')) body.include_reasoning = true;
-    if (includeOptional && modelSupports(opts.model, 'temperature')) body.temperature = 0.7;
-    if (includeTools && tools.length > 0 && modelSupports(opts.model, 'tools')) body.tools = tools;
+    if (step.optional && modelSupports(opts.model, 'include_reasoning')) body.include_reasoning = true;
+    if (step.optional && modelSupports(opts.model, 'temperature')) body.temperature = 0.7;
+    if (step.tools !== 'none' && modelSupports(opts.model, 'tools')) {
+      const list =
+        step.tools === 'core'
+          ? tools.filter((t) =>
+              CORE_TOOL_NAMES.has((t as { function?: { name?: string } })?.function?.name ?? ''),
+            )
+          : tools;
+      if (list.length > 0) body.tools = list;
+    }
     return body;
   };
 
@@ -247,39 +313,51 @@ async function requestCompletion(opts: {
     signal: opts.signal,
   };
 
-  let includeTools = true;
-  let includeOptional = true;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  let stepIdx = 0;
+  let transientRetries = 0;
+  let lastStatus = 0;
+  let lastDetail = '';
+
+  for (let guard = 0; guard < 8; guard++) {
     if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const step = steps[stepIdx];
     const res = await fetch(`${BASE}/chat/completions`, {
       ...requestInit,
-      body: JSON.stringify(makeBody(includeTools, includeOptional)),
+      body: JSON.stringify(makeBody(step)),
     });
-    if (res.ok) return res;
+    if (res.ok) {
+      return {
+        res,
+        degradedTools: wantsTools && step.tools === 'none',
+        degradedParams: !step.optional,
+      };
+    }
 
     const detail = await responseDetail(res);
+    lastStatus = res.status;
+    lastDetail = detail;
     if (opts.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-    if (res.status === 429) {
+    if (res.status === 429 && transientRetries < 1) {
+      transientRetries++;
       const retryAfter = Number(res.headers.get('retry-after'));
       const waitMs = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 6) * 1000 : 1800;
       await delay(waitMs, opts.signal);
       continue;
     }
-    // Ücretsiz modellerde sağlayıcı geçici 502/503 döndürebilir; bir kez dene.
-    if (res.status >= 502 && res.status <= 504 && attempt === 0) {
+    // Ücretsiz modellerde sağlayıcı geçici 502/503 döndürebilir; kısa bekleyip dene.
+    if (res.status >= 502 && res.status <= 504 && transientRetries < 2) {
+      transientRetries++;
       await delay(900, opts.signal);
       continue;
     }
-    // Bazı modeller sıcaklık / akıl yürütme / araç parametrelerini kabul etmez.
-    if (res.status === 400 && isUnsupportedParamError(detail) && attempt < 2) {
-      if (includeOptional) includeOptional = false;
-      else includeTools = false;
+    if ((res.status === 400 || res.status === 422) && stepIdx < steps.length - 1) {
+      stepIdx++;
       continue;
     }
-    throw new Error(friendlyError(res.status, detail));
+    throw apiError(res.status, detail);
   }
-  throw new Error('Yanıt alınamadı. Farklı bir model deneyebilirsiniz.');
+  throw apiError(lastStatus || 500, lastDetail);
 }
 
 /**
@@ -315,7 +393,10 @@ async function readCompletion(
         continue;
       }
       if (json.error?.message) {
-        throw new Error(friendlyError(json.error.code ?? 500, json.error.message));
+        const msg = json.error.message;
+        const raw = json.error.metadata?.raw;
+        const detail = raw && raw !== msg ? `${msg} · ${cleanDetail(raw, 200)}` : msg;
+        throw apiError(json.error.code ?? 500, detail);
       }
       const delta = json.choices?.[0]?.delta;
       if (!delta) continue;
@@ -352,6 +433,22 @@ async function readCompletion(
 }
 
 const MAX_TOOL_ROUNDS = 4;
+const MAX_MODEL_FALLBACKS = 3;
+
+/** Araç destekli ücretsiz modelleri önce deneyecek şekilde aday sırası üretir. */
+function modelCandidates(current: string): string[] {
+  const others = [...allowedModelIds]
+    .filter((id) => id !== current && modelSupports(id, 'tools') && !isModelToolsBroken(id))
+    .sort((a, b) => {
+      const score = (id: string) =>
+        /^google\/gemma-4-(31b|26b)-it:free$/.test(id) ? 0 : /gemma|nemotron-3\.5/i.test(id) ? 1 : 2;
+      return score(a) - score(b) || a.localeCompare(b);
+    });
+  // Geçmişte araçları reddeden model en sona; böylece araştırma yeniden çalışır.
+  return isModelToolsBroken(current)
+    ? [...others.slice(0, MAX_MODEL_FALLBACKS), current]
+    : [current, ...others.slice(0, MAX_MODEL_FALLBACKS)];
+}
 
 export async function streamChat(opts: {
   apiKey: string;
@@ -362,62 +459,100 @@ export async function streamChat(opts: {
   callbacks: StreamCallbacks;
   /** Yanıt durdurulduğunda kısmen üretilen araç sonuçlarını da iletir. */
 }): Promise<void> {
-  const { apiKey, model, signal, callbacks } = opts;
+  let model = opts.model;
+  const { apiKey, signal, callbacks } = opts;
   if (!model) throw new Error('Model seçilmedi. Ayarlar\'dan bir model seçin.');
   if (!allowedModelIds.has(model)) {
     throw new Error('Seçilen model kullanılamıyor. Ayarlar\'dan farklı bir model seçin.');
   }
   if (!apiKey.trim()) throw new Error('API anahtarı gerekli.');
 
-  const messages: HistoryMessage[] = opts.messages.map((m) => ({ ...m }));
+  const baseMessages: HistoryMessage[] = opts.messages.map((m) => ({ ...m }));
   const tools = opts.tools ?? [];
-  const attachments: Attachment[] = [];
-  let reasoning = '';
-  let fullContent = '';
+  const candidates = modelCandidates(model);
 
-  for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-    const roundTools = round < MAX_TOOL_ROUNDS ? tools : [];
-    const res = await requestCompletion({
-      apiKey,
-      model,
-      messages,
-      tools: roundTools,
-      signal,
-    });
-    const out = await readCompletion(res, callbacks);
-    reasoning += out.reasoning;
-    fullContent += out.content;
+  async function runWithModel(modelId: string): Promise<void> {
+    const messages: HistoryMessage[] = baseMessages.map((m) => ({ ...m }));
+    const attachments: Attachment[] = [];
+    let reasoning = '';
+    let fullContent = '';
+    let fallbackNotified = false;
 
-    if (out.toolCalls.length === 0 || !callbacks.onToolResult) {
-      callbacks.onDone({ content: fullContent || out.content, reasoning, attachments });
-      return;
-    }
-
-    callbacks.onToolCalls?.(out.toolCalls);
-    messages.push({
-      role: 'assistant',
-      content: out.content || null,
-      tool_calls: out.toolCalls,
-    });
-
-    for (const call of out.toolCalls) {
-      const outcome = await callbacks.onToolResult(call);
-      if (outcome.attachment) attachments.push(outcome.attachment);
-      messages.push({
-        role: 'tool',
-        tool_call_id: call.id,
-        name: call.name,
-        content: outcome.content.slice(0, 26_000),
+    for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+      const roundTools = round < MAX_TOOL_ROUNDS ? tools : [];
+      const { res, degradedTools } = await requestCompletion({
+        apiKey,
+        model: modelId,
+        messages,
+        tools: roundTools,
+        signal,
       });
+      if (degradedTools && !fallbackNotified && roundTools.length > 0) {
+        fallbackNotified = true;
+        markModelToolsBroken(modelId);
+        callbacks.onFallback?.(
+          'Bu model araç çağrısını kabul etmediği için araştırma/PDF araçları devre dışı kaldı ve normal yanıt üretildi. ' +
+            'Akademik araştırma ve PDF için Ayarlar > Model bölümünden araç destekli başka bir model seçin.',
+        );
+      }
+      const out = await readCompletion(res, callbacks);
+      reasoning += out.reasoning;
+      fullContent += out.content;
+
+      if (out.toolCalls.length === 0 || !callbacks.onToolResult) {
+        callbacks.onDone({ content: fullContent || out.content, reasoning, attachments });
+        return;
+      }
+
+      callbacks.onToolCalls?.(out.toolCalls);
+      messages.push({
+        role: 'assistant',
+        content: out.content || null,
+        tool_calls: out.toolCalls,
+      });
+
+      for (const call of out.toolCalls) {
+        const outcome = await callbacks.onToolResult(call);
+        if (outcome.attachment) attachments.push(outcome.attachment);
+        messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          name: call.name,
+          content: outcome.content.slice(0, 26_000),
+        });
+      }
     }
+
+    // Güvenlik: araç döngüsü sonunda metin yanıt üretilemezse kullanıcıyı bilgilendir.
+    callbacks.onDone({
+      content: fullContent || 'Araçlar çalıştırıldı ancak son yanıt oluşturulamadı. Lütfen tekrar deneyin.',
+      reasoning,
+      attachments,
+    });
   }
 
-  // Güvenlik: araç döngüsü sonunda metin yanıt üretilemezse kullanıcıyı bilgilendir.
-  callbacks.onDone({
-    content: fullContent || 'Araçlar çalıştırıldı ancak son yanıt oluşturulamadı. Lütfen tekrar deneyin.',
-    reasoning,
-    attachments,
-  });
+  let lastError: unknown;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    model = candidate;
+    if (i > 0) {
+      callbacks.onReset?.();
+      markModelToolsBroken(candidates[i - 1]);
+    }
+    try {
+      await runWithModel(candidate);
+      if (i > 0) {
+        callbacks.onModelFallback?.(candidates[0], candidate, cleanDetail((lastError as Error)?.message ?? '', 140));
+      }
+      return;
+    } catch (err) {
+      lastError = err;
+      const isRetryableModelError =
+        err instanceof OpenRouterError && (err.status === 400 || err.status === 422 || err.status === 404);
+      if (!isRetryableModelError || i === candidates.length - 1) throw err;
+    }
+  }
+  throw lastError;
 }
 
 /** Eski sohbet mesajlarını (toolRuns dahil) OpenRouter geçmişine çevirir. */

@@ -178,6 +178,7 @@ export function SettingsModal() {
               {models.map((m) => (
                 <option key={m.id} value={m.id}>
                   {modelDisplayName(m)}
+                  {m.supported_parameters?.includes('tools') ? ' · araç destekli' : ''}
                 </option>
               ))}
             </select>
@@ -188,6 +189,16 @@ export function SettingsModal() {
                 <>
                   <span aria-hidden="true">·</span>
                   <span>{contextLabel}</span>
+                </>
+              ) : null}
+              {selectedModel ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {selectedModel.supported_parameters?.includes('tools')
+                      ? 'Araç destekli (araştırma/PDF)'
+                      : 'Araçsız model'}
+                  </span>
                 </>
               ) : null}
             </div>
